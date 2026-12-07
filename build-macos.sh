@@ -2,25 +2,37 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+TARGET="${1:-}"
 DIST_DIR="$ROOT_DIR/dist-macos"
 APP_NAME="经院杯监考客户端.app"
 APP_DIR="$DIST_DIR/$APP_NAME"
 
-echo "=== 1. Running exam-server-rs tests & macOS release build ==="
-cargo test --manifest-path "$ROOT_DIR/exam-server-rs/Cargo.toml"
-cargo build --release --manifest-path "$ROOT_DIR/exam-server-rs/Cargo.toml"
-
-echo "=== 2. Running exam-client-rs tests & macOS release build ==="
-cargo test --manifest-path "$ROOT_DIR/exam-client-rs/Cargo.toml"
-cargo build --release --manifest-path "$ROOT_DIR/exam-client-rs/Cargo.toml"
+if [ -n "$TARGET" ]; then
+  echo "=== 1. Building exam-server-rs for macOS target $TARGET ==="
+  cargo build --release --target "$TARGET" --manifest-path "$ROOT_DIR/exam-server-rs/Cargo.toml"
+  echo "=== 2. Building exam-client-rs for macOS target $TARGET ==="
+  cargo build --release --target "$TARGET" --manifest-path "$ROOT_DIR/exam-client-rs/Cargo.toml"
+  SERVER_BIN="$ROOT_DIR/exam-server-rs/target/$TARGET/release/exam-server-rs"
+  CLIENT_BIN="$ROOT_DIR/exam-client-rs/target/$TARGET/release/exam-client-rs"
+else
+  echo "=== 1. Running exam-server-rs tests & macOS release build ==="
+  cargo test --manifest-path "$ROOT_DIR/exam-server-rs/Cargo.toml"
+  cargo build --release --manifest-path "$ROOT_DIR/exam-server-rs/Cargo.toml"
+  echo "=== 2. Running exam-client-rs tests & macOS release build ==="
+  cargo test --manifest-path "$ROOT_DIR/exam-client-rs/Cargo.toml"
+  cargo build --release --manifest-path "$ROOT_DIR/exam-client-rs/Cargo.toml"
+  SERVER_BIN="$ROOT_DIR/exam-server-rs/target/release/exam-server-rs"
+  CLIENT_BIN="$ROOT_DIR/exam-client-rs/target/release/exam-client-rs"
+fi
 
 echo "=== 3. Packaging macOS .app bundle ==="
 rm -rf "$DIST_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-cp "$ROOT_DIR/exam-client-rs/target/release/exam-client-rs" "$APP_DIR/Contents/MacOS/exam-client-rs"
+cp "$CLIENT_BIN" "$APP_DIR/Contents/MacOS/exam-client-rs"
 cp "$ROOT_DIR/exam-client-rs/config.default.json" "$APP_DIR/Contents/MacOS/config.json"
-cp "$ROOT_DIR/exam-server-rs/target/release/exam-server-rs" "$DIST_DIR/exam-server-rs"
+cp "$SERVER_BIN" "$DIST_DIR/exam-server-rs"
+chmod +x "$APP_DIR/Contents/MacOS/exam-client-rs" "$DIST_DIR/exam-server-rs"
 
 # Generate AppIcon.icns from school logo.png when iconutil + sips are available (native macOS)
 if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then

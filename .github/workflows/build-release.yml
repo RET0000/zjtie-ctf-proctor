@@ -64,24 +64,30 @@ jobs:
 
   build-macos:
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: macos-14
-            arch: arm64
+          - arch: arm64
             target: aarch64-apple-darwin
-          - os: macos-13
-            arch: x86_64
+            run_tests: "true"
+          - arch: x86_64
             target: x86_64-apple-darwin
-    runs-on: ${{ matrix.os }}
+            run_tests: "false"
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Run macOS unit & integration tests (native arm64)
+        if: matrix.run_tests == 'true'
+        run: |
+          cargo test --manifest-path exam-server-rs/Cargo.toml
+          cargo test --manifest-path exam-client-rs/Cargo.toml
       - name: Build & Package macOS (${{ matrix.arch }})
         run: |
           chmod +x ./build-macos.sh
-          ./build-macos.sh
+          ./build-macos.sh "${{ matrix.target }}"
           cd dist-macos
           zip -r "../zjtie-exam-macos-${{ matrix.arch }}.zip" .
       - uses: actions/upload-artifact@v4
