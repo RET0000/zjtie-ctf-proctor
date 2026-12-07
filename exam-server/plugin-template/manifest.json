@@ -1,0 +1,46 @@
+{
+  "manifest_version": 3,
+  "name": "浙江经济职业技术学院",
+  "version": "1.2.34",
+  "description": "从服务端读取考试地址，在考生授权后持续采集整屏并记录考试事件。",
+  "permissions": [
+    "storage",
+    "tabs",
+    "scripting",
+    "alarms",
+    "offscreen",
+    "system.cpu",
+    "system.memory",
+    "system.display"
+  ],
+  "host_permissions": [
+    "http://172.16.101.217:8787/*"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "src/background/index.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "浙江经济职业技术学院",
+    "default_icon": {
+      "16": "assets/icons/icon16.png",
+      "32": "assets/icons/icon32.png",
+      "48": "assets/icons/icon48.png",
+      "128": "assets/icons/icon128.png"
+    },
+    "default_popup": "pages/popup.html"
+  },
+  "icons": {
+    "16": "assets/icons/icon16.png",
+    "32": "assets/icons/icon32.png",
+    "48": "assets/icons/icon48.png",
+    "128": "assets/icons/icon128.png"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none'; connect-src 'self' http://*:* https://*:* ws://*:* wss://*:*"
+  }
+}

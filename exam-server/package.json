@@ -1,0 +1,19 @@
+{
+  "name": "exam-proctor-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js",
+    "build-plugin": "node scripts/build-plugin.js"
+  },
+  "dependencies": {
+    "adm-zip": "^0.6.1",
+    "express": "^5.1.0",
+    "ws": "^8.18.0"
+  }
+}

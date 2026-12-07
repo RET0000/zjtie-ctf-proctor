@@ -1,0 +1,31 @@
+# Rust build artifacts
+target/
+**/target/
+
+# Compiled release artifacts & archives
+dist/
+dist-macos/
+dist-win/
+*.exe
+*.deb
+*.zip
+*.tar.gz
+
+# Runtime server data, SQLite DB, screenshots & generated credentials
+data/
+**/data/
+*.db
+*.db-wal
+*.db-shm
+admin.json
+policy.json
+
+# Node.js / Electron build & dependencies
+node_modules/
+**/node_modules/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp

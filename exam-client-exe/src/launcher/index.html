@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>浙江经济职业技术学院 · 经院杯</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main class="popup">
+      <header class="popup-header">
+        <div>
+          <h1>经院杯</h1>
+          <p class="subtitle">网络安全实战技能竞赛</p>
+        </div>
+        <img class="brand-icon" src="../../assets/icons/icon48.png" alt="" width="44" height="44" />
+        <p class="event-name">浙江经济职业技术学院 · 经院杯实时监考客户端</p>
+      </header>
+
+      <div class="popup-controls">
+        <p id="status" role="status" data-state="loading">正在连接监考服务器读取配置…</p>
+
+        <section class="info-card" aria-label="监考状态">
+          <div class="info-row">
+            <span class="info-key">监考服务端</span>
+            <span id="meta-server" class="info-val mono">-</span>
+          </div>
+          <div class="info-row">
+            <span class="info-key">考试平台</span>
+            <span id="meta-platform" class="info-val mono">-</span>
+          </div>
+          <div class="info-row">
+            <span class="info-key">绑定账号</span>
+            <span id="meta-user" class="info-val">未登录</span>
+          </div>
+          <div class="info-row">
+            <span class="info-key">屏幕监控</span>
+            <span id="meta-share" class="info-val">未开启</span>
+          </div>
+          <div class="info-row">
+            <span class="info-key">实时推流 / 截图</span>
+            <span id="meta-stream" class="info-val">未连接 · 0 张</span>
+          </div>
+        </section>
+
+        <div class="actions">
+          <button id="open" type="button" disabled>
+            <span class="action-icon enter-icon" aria-hidden="true"></span>打开考试平台
+          </button>
+          <button id="end" type="button" class="secondary">
+            <span class="action-icon stop-icon" aria-hidden="true"></span>结束考试
+          </button>
+        </div>
+
+        <div class="footer-bar">
+          <span id="version-label" class="muted">桌面版 v1.2.34</span>
+          <button id="reload" type="button" class="link-btn">重新读取配置</button>
+        </div>
+      </div>
+    </main>
+    <script src="./renderer.js"></script>
+  </body>
+</html>

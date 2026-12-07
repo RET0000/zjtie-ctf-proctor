@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>经院杯</title>
+    <link rel="stylesheet" href="../assets/styles/popup.css" />
+  </head>
+
+  <body>
+    <main class="popup">
+      <header class="popup-header">
+        <h1>经院杯</h1>
+        <img class="brand-icon" src="../assets/icons/icon48.png" alt="" width="38" height="38" />
+        <p class="event-name">浙江经济职业技术学院 · 经院杯</p>
+      </header>
+      <div class="popup-controls">
+        <p id="status" role="status" data-state="loading">正在读取配置…</p>
+        <div class="actions">
+          <button id="open" type="button" disabled>
+            <span class="action-icon enter-icon" aria-hidden="true"></span>打开考试平台
+          </button>
+          <button id="end" type="button" class="secondary">
+            <span class="action-icon stop-icon" aria-hidden="true"></span>结束考试
+          </button>
+        </div>
+      </div>
+    </main>
+    <script type="module" src="../src/popup/index.js"></script>
+  </body>
+</html>

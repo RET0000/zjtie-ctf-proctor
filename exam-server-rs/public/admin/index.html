@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>浙江经济职业技术学院 · 经院杯监考管理后台</title>
+    <link rel="icon" href="./logo.png" type="image/png" />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header id="topbar" class="topbar" hidden>
+      <div class="topbar-inner">
+        <a href="#/sessions" class="topbar-brand">
+          <img src="./logo.png" alt="校徽" class="brand-logo" />
+          <div class="brand-text">
+            <span class="brand-title">浙江经济职业技术学院</span>
+            <span class="brand-sub">经院杯实时监考管理后台</span>
+          </div>
+        </a>
+        <nav class="topbar-nav">
+          <a href="#/sessions" id="nav-sessions">监考会话</a>
+          <a href="#/settings" id="nav-settings">比赛策略</a>
+          <a href="#/maintenance" id="nav-maintenance">清理与校验</a>
+          <button id="logout-btn" type="button" class="btn btn-ghost">退出登录</button>
+        </nav>
+      </div>
+    </header>
+    <main id="app" class="container"></main>
+    <div id="lightbox" class="lightbox" hidden>
+      <div class="lightbox-backdrop"></div>
+      <div class="lightbox-content">
+        <button id="lightbox-close" type="button" class="btn btn-secondary lightbox-close">关闭预览</button>
+        <img id="lightbox-img" alt="截图预览" />
+        <p id="lightbox-caption" class="lightbox-caption"></p>
+      </div>
+    </div>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
