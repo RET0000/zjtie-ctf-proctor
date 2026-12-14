@@ -1197,3 +1197,33 @@ async fn test_integrity_chunk_challenge_pass_tamper_and_graceful_fallback() {
     let _ = f_ws.close(None).await;
     server.close().await;
 }
+
+#[tokio::test]
+async fn test_admin_static_assets_and_es_modules() {
+    let harness = TestHarness::start("StaticPass123").await;
+    let expected_assets: &[(&str, &str)] = &[
+        ("/admin/", "text/html"),
+        ("/admin/index.html", "text/html"),
+        ("/admin/style.css", "text/css"),
+        ("/admin/logo.png", "image/png"),
+        ("/admin/app.js", "application/javascript"),
+        ("/admin/js/api.js", "application/javascript"),
+        ("/admin/js/ui.js", "application/javascript"),
+        ("/admin/js/lightbox.js", "application/javascript"),
+        ("/admin/js/alerts.js", "application/javascript"),
+        ("/admin/js/live.js", "application/javascript"),
+        ("/admin/js/views/login.js", "application/javascript"),
+        ("/admin/js/views/sessions.js", "application/javascript"),
+        ("/admin/js/views/detail.js", "application/javascript"),
+        ("/admin/js/views/settings.js", "application/javascript"),
+        ("/admin/js/views/maintenance.js", "application/javascript"),
+    ];
+    for &(asset_path, expected_ct) in expected_assets {
+        let resp = harness.client.get(format!("{}{asset_path}", harness.base_http)).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "static asset should return 200: {asset_path}");
+        let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(ct.contains(expected_ct), "unexpected content-type for {asset_path}: {ct}");
+        assert!(!resp.bytes().await.unwrap().is_empty(), "empty body for {asset_path}");
+    }
+    harness.server.close().await;
+}

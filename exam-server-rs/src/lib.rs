@@ -34,6 +34,20 @@ const ADMIN_INDEX_HTML: &str = include_str!("../public/admin/index.html");
 const ADMIN_STYLE_CSS: &str = include_str!("../public/admin/style.css");
 const ADMIN_APP_JS: &str = include_str!("../public/admin/app.js");
 const ADMIN_LOGO_PNG: &[u8] = include_bytes!("../public/admin/logo.png");
+const JS_CONTENT_TYPE: &str = "application/javascript; charset=utf-8";
+
+const ADMIN_JS_MODULES: &[(&str, &str)] = &[
+    ("/admin/js/api.js", include_str!("../public/admin/js/api.js")),
+    ("/admin/js/ui.js", include_str!("../public/admin/js/ui.js")),
+    ("/admin/js/lightbox.js", include_str!("../public/admin/js/lightbox.js")),
+    ("/admin/js/alerts.js", include_str!("../public/admin/js/alerts.js")),
+    ("/admin/js/live.js", include_str!("../public/admin/js/live.js")),
+    ("/admin/js/views/login.js", include_str!("../public/admin/js/views/login.js")),
+    ("/admin/js/views/sessions.js", include_str!("../public/admin/js/views/sessions.js")),
+    ("/admin/js/views/detail.js", include_str!("../public/admin/js/views/detail.js")),
+    ("/admin/js/views/settings.js", include_str!("../public/admin/js/views/settings.js")),
+    ("/admin/js/views/maintenance.js", include_str!("../public/admin/js/views/maintenance.js")),
+];
 
 pub struct ServerHandle {
     pub http_port: u16,
@@ -90,19 +104,27 @@ fn load_discovered_baselines(db: &DbPool, data_dir: &std::path::Path, server_sha
     loaded_count
 }
 
-fn build_http_app(api_router: Router, admin_router: Router, ws_hub: WsHub) -> Router {
-    let ws_router = Router::new()
-        .route("/ws", get(axum_ws_handler))
-        .with_state(ws_hub);
-    Router::new()
+fn build_admin_static_router() -> Router {
+    let mut router = Router::new()
         .route("/", get(|| async { Redirect::temporary("/admin/") }))
         .route("/admin", get(|| async { Redirect::temporary("/admin/") }))
         .route("/admin/", get(|| async { static_asset("text/html; charset=utf-8", ADMIN_INDEX_HTML) }))
         .route("/admin/index.html", get(|| async { static_asset("text/html; charset=utf-8", ADMIN_INDEX_HTML) }))
         .route("/admin/style.css", get(|| async { static_asset("text/css; charset=utf-8", ADMIN_STYLE_CSS) }))
-        .route("/admin/app.js", get(|| async { static_asset("application/javascript; charset=utf-8", ADMIN_APP_JS) }))
+        .route("/admin/app.js", get(|| async { static_asset(JS_CONTENT_TYPE, ADMIN_APP_JS) }))
         .route("/admin/logo.png", get(|| async { static_bytes("image/png", ADMIN_LOGO_PNG) }))
-        .route("/favicon.ico", get(|| async { static_bytes("image/png", ADMIN_LOGO_PNG) }))
+        .route("/favicon.ico", get(|| async { static_bytes("image/png", ADMIN_LOGO_PNG) }));
+    for &(route_path, source_body) in ADMIN_JS_MODULES {
+        router = router.route(route_path, get(move || async move { static_asset(JS_CONTENT_TYPE, source_body) }));
+    }
+    router
+}
+
+fn build_http_app(api_router: Router, admin_router: Router, ws_hub: WsHub) -> Router {
+    let ws_router = Router::new()
+        .route("/ws", get(axum_ws_handler))
+        .with_state(ws_hub);
+    build_admin_static_router()
         .merge(ws_router)
         .nest("/api", api_router)
         .nest("/admin/api", admin_router)
