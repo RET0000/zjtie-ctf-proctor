@@ -12,46 +12,51 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+const EVENT_NAME_TABLE: &[(&str, &str)] = &[
+    ("start", "自动开始检测"),
+    ("end", "结束检测"),
+    ("tab_away", "切换到其他标签页"),
+    ("tab_back", "返回考试标签页"),
+    ("browser_blur", "窗口失去焦点"),
+    ("window_away", "切换到其他窗口"),
+    ("window_back", "考试窗口恢复焦点"),
+    ("page_blur", "页面失去焦点"),
+    ("page_focus", "页面恢复焦点"),
+    ("hidden", "页面被隐藏"),
+    ("visible", "页面恢复可见"),
+    ("fullscreen_exit", "退出页面全屏"),
+    ("fullscreen_enter", "进入页面全屏"),
+    ("window_fullscreen_exit", "退出窗口全屏"),
+    ("window_fullscreen_enter", "进入窗口全屏"),
+    ("minimized", "窗口最小化"),
+    ("navigation", "考试页面跳转或刷新"),
+    ("screen_start", "整屏共享已开启"),
+    ("screen_stop", "整屏共享已停止"),
+    ("screen_error", "屏幕采集异常"),
+    ("screenshot", "保存截图"),
+    ("identity", "绑定考试账号"),
+    ("vm_suspected", "检测到疑似虚拟机环境"),
+    ("screen_switch", "切屏"),
+    ("clipboard_blocked", "已阻止复制、剪切或粘贴"),
+    ("contextmenu_blocked", "已阻止右键菜单"),
+    ("drag_blocked", "已阻止拖放"),
+    ("shortcut_blocked", "已阻止受限快捷键"),
+    ("guard_start", "开启全屏考试模式"),
+    ("guard_resume", "恢复全屏作答"),
+    ("guard_end", "结束全屏考试模式"),
+    ("ai_traffic", "检测到 AI 工具网络流量"),
+    ("ai_window", "检测到 AI 工具窗口"),
+    ("ai_monitor", "AI 流量检测已启动"),
+    ("stealth_window", "检测到防截屏/隐身窗口工具"),
+    ("checksum_mismatch", "客户端校验和异常"),
+];
+
 pub fn event_name(evt_type: &str) -> &'static str {
-    match evt_type {
-        "start" => "自动开始检测",
-        "end" => "结束检测",
-        "tab_away" => "切换到其他标签页",
-        "tab_back" => "返回考试标签页",
-        "browser_blur" => "窗口失去焦点",
-        "window_away" => "切换到其他窗口",
-        "window_back" => "考试窗口恢复焦点",
-        "page_blur" => "页面失去焦点",
-        "page_focus" => "页面恢复焦点",
-        "hidden" => "页面被隐藏",
-        "visible" => "页面恢复可见",
-        "fullscreen_exit" => "退出页面全屏",
-        "fullscreen_enter" => "进入页面全屏",
-        "window_fullscreen_exit" => "退出窗口全屏",
-        "window_fullscreen_enter" => "进入窗口全屏",
-        "minimized" => "窗口最小化",
-        "navigation" => "考试页面跳转或刷新",
-        "screen_start" => "整屏共享已开启",
-        "screen_stop" => "整屏共享已停止",
-        "screen_error" => "屏幕采集异常",
-        "screenshot" => "保存截图",
-        "identity" => "绑定考试账号",
-        "vm_suspected" => "检测到疑似虚拟机环境",
-        "screen_switch" => "切屏",
-        "clipboard_blocked" => "已阻止复制、剪切或粘贴",
-        "contextmenu_blocked" => "已阻止右键菜单",
-        "drag_blocked" => "已阻止拖放",
-        "shortcut_blocked" => "已阻止受限快捷键",
-        "guard_start" => "开启全屏考试模式",
-        "guard_resume" => "恢复全屏作答",
-        "guard_end" => "结束全屏考试模式",
-        "ai_traffic" => "检测到 AI 工具网络流量",
-        "ai_window" => "检测到 AI 工具窗口",
-        "ai_monitor" => "AI 流量检测已启动",
-        "stealth_window" => "检测到防截屏/隐身窗口工具",
-        "checksum_mismatch" => "客户端校验和异常",
-        _ => "监考事件",
-    }
+    EVENT_NAME_TABLE
+        .iter()
+        .find(|&&(event_code, _)| event_code == evt_type)
+        .map(|&(_, display_name)| display_name)
+        .unwrap_or("监考事件")
 }
 
 pub fn is_warning_type(evt_type: &str) -> bool {
@@ -122,12 +127,16 @@ pub fn normalize_ws_url(raw: &str) -> Result<String, String> {
 
 pub fn safe_url(raw: &str) -> String {
     match Url::parse(raw.trim()) {
-        Ok(u) => {
-            let origin = match u.port() {
-                Some(p) => format!("{}://{}:{}", u.scheme(), u.host_str().unwrap_or(""), p),
-                None => format!("{}://{}", u.scheme(), u.host_str().unwrap_or("")),
+        Ok(parsed_url) => {
+            let host = parsed_url.host_str().unwrap_or("");
+            let origin = match parsed_url.port() {
+                Some(port) => format!("{}://{host}:{port}", parsed_url.scheme()),
+                None => format!("{}://{host}", parsed_url.scheme()),
             };
-            format!("{origin}{}", u.path()).chars().take(600).collect()
+            format!("{origin}{}", parsed_url.path())
+                .chars()
+                .take(600)
+                .collect()
         }
         Err(_) => String::new(),
     }

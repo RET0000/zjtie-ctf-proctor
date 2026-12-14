@@ -8,7 +8,8 @@ ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
 PKG_DIR="$DIST_DEB/pkg-root"
 DEB_FILE="$DIST_DEB/exam-server-rs_${VERSION}_${ARCH}.deb"
 
-echo "=== 1. Running exam-server-rs tests & Debian release build ==="
+echo "=== 1. Running exam-server-rs clippy, tests & Debian release build ==="
+cargo clippy --all-targets --manifest-path "$ROOT_DIR/exam-server-rs/Cargo.toml"
 cargo test --manifest-path "$ROOT_DIR/exam-server-rs/Cargo.toml"
 cargo build --release --manifest-path "$ROOT_DIR/exam-server-rs/Cargo.toml"
 

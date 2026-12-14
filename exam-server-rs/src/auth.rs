@@ -8,25 +8,25 @@ pub fn hash_token(token: &str) -> String {
 }
 
 pub fn timing_safe_equal_str(a: &str, b: &str) -> bool {
-    let ba = a.as_bytes();
-    let bb = b.as_bytes();
-    if ba.len() != bb.len() {
+    let left_bytes = a.as_bytes();
+    let right_bytes = b.as_bytes();
+    if left_bytes.len() != right_bytes.len() {
         return false;
     }
-    ba.ct_eq(bb).into()
+    left_bytes.ct_eq(right_bytes).into()
 }
 
 pub fn verify_bearer_token(auth_header: Option<&str>, expected_token_hash: &str) -> bool {
-    let Some(header) = auth_header else {
+    let Some(header_value) = auth_header else {
         return false;
     };
-    let Some(rest) = header.strip_prefix("Bearer ") else {
+    let Some(bearer_payload) = header_value.strip_prefix("Bearer ") else {
         return false;
     };
-    let provided = rest.trim();
-    if provided.is_empty() {
+    let provided_token = bearer_payload.trim();
+    if provided_token.is_empty() {
         return false;
     }
-    let provided_hash = hash_token(provided);
+    let provided_hash = hash_token(provided_token);
     timing_safe_equal_str(&provided_hash, expected_token_hash)
 }

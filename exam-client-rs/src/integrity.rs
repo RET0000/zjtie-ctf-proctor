@@ -1,7 +1,7 @@
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -42,35 +42,35 @@ pub fn normalize_sha256(raw: &str) -> Option<String> {
 }
 
 pub fn compute_file_sha256(path: &Path) -> Result<(String, u64), String> {
-    let mut file = File::open(path).map_err(|e| format!("无法打开可执行文件计算校验和：{e}"))?;
+    let mut file = File::open(path).map_err(|err| format!("无法打开可执行文件计算校验和：{err}"))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total: u64 = 0;
+    let mut read_buffer = [0u8; 64 * 1024];
+    let mut total_bytes: u64 = 0;
     loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| format!("读取可执行文件计算校验和失败：{e}"))?;
-        if n == 0 {
+        let bytes_read = file
+            .read(&mut read_buffer)
+            .map_err(|err| format!("读取可执行文件计算校验和失败：{err}"))?;
+        if bytes_read == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
-        total = total.saturating_add(n as u64);
+        hasher.update(&read_buffer[..bytes_read]);
+        total_bytes = total_bytes.saturating_add(bytes_read as u64);
     }
-    Ok((hex::encode(hasher.finalize()), total))
+    Ok((hex::encode(hasher.finalize()), total_bytes))
 }
 
 pub fn compute_self_integrity() -> BinaryIntegrity {
     let exe_path = env::current_exe().ok();
     let exe_name = exe_path
         .as_ref()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str())
         .unwrap_or("exam-client-rs")
         .to_string();
 
     let (sha256, exe_size) = exe_path
         .as_deref()
-        .and_then(|p| compute_file_sha256(p).ok())
+        .and_then(|path| compute_file_sha256(path).ok())
         .unwrap_or_default();
 
     BinaryIntegrity {
@@ -98,7 +98,66 @@ pub fn compute_integrity_proof(exe_sha256: &str, nonce: &str, session_id: &str) 
 
 pub fn recompute_current_sha256() -> Option<String> {
     let exe_path = env::current_exe().ok()?;
-    compute_file_sha256(&exe_path).ok().map(|(h, _)| h)
+    compute_file_sha256(&exe_path).ok().map(|(sha256_hash, _)| sha256_hash)
+}
+
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+pub fn compute_chunk_proof(
+    chunk_sha256: &str,
+    offset: u64,
+    len: u32,
+    nonce: &str,
+    session_id: &str,
+) -> String {
+    if chunk_sha256.is_empty() || len == 0 || nonce.is_empty() || session_id.is_empty() {
+        return String::new();
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(chunk_sha256.as_bytes());
+    hasher.update(b":");
+    hasher.update(offset.to_string().as_bytes());
+    hasher.update(b":");
+    hasher.update(len.to_string().as_bytes());
+    hasher.update(b":");
+    hasher.update(nonce.as_bytes());
+    hasher.update(b":");
+    hasher.update(session_id.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub fn compute_file_chunk_proof(
+    path: &Path,
+    offset: u64,
+    len: u32,
+    nonce: &str,
+    session_id: &str,
+) -> Result<String, String> {
+    if len == 0 || len > 1024 * 1024 {
+        return Err("抽样校验长度无效".to_string());
+    }
+    let mut file = File::open(path).map_err(|err| format!("打开文件失败：{err}"))?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|err| format!("定位文件偏移失败：{err}"))?;
+    let mut buf = vec![0u8; len as usize];
+    file.read_exact(&mut buf)
+        .map_err(|err| format!("读取文件切片失败：{err}"))?;
+    let chunk_sha = sha256_bytes(&buf);
+    Ok(compute_chunk_proof(&chunk_sha, offset, len, nonce, session_id))
+}
+
+pub fn compute_self_chunk_proof(
+    offset: u64,
+    len: u32,
+    nonce: &str,
+    session_id: &str,
+) -> Result<String, String> {
+    let exe_path = env::current_exe().map_err(|err| format!("无法获取自身路径：{err}"))?;
+    compute_file_chunk_proof(&exe_path, offset, len, nonce, session_id)
 }
 
 #[cfg(test)]
@@ -131,5 +190,16 @@ mod tests {
         assert_eq!(p1.len(), 64);
         assert_eq!(p1, p2);
         assert_ne!(p1, p3);
+    }
+
+    #[test]
+    fn test_self_chunk_proof_matches_raw_slice() {
+        let exe_path = env::current_exe().unwrap();
+        let proof = compute_self_chunk_proof(0, 64, "nonce-a", "sess-1").unwrap();
+        assert_eq!(proof.len(), 64);
+        let proof_again = compute_file_chunk_proof(&exe_path, 0, 64, "nonce-a", "sess-1").unwrap();
+        assert_eq!(proof, proof_again);
+        let proof_other_nonce = compute_self_chunk_proof(0, 64, "nonce-b", "sess-1").unwrap();
+        assert_ne!(proof, proof_other_nonce);
     }
 }

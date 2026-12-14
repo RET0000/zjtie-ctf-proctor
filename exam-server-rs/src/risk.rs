@@ -65,39 +65,38 @@ pub fn is_integrity_event(event_type: &str) -> bool {
     INTEGRITY_EVENT_TYPES.contains(&event_type)
 }
 
+fn query_distinct_column_set(conn: &rusqlite::Connection, sql: &str) -> HashSet<String> {
+    let mut values = HashSet::new();
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return values;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+        return values;
+    };
+    for value in rows.flatten() {
+        values.insert(value);
+    }
+    values
+}
+
 pub fn build_cross_use_sets(db: &DbPool) -> CrossUseSets {
     db.with_conn(|conn| {
-        let mut cross_installations = HashSet::new();
-        let mut cross_usernames = HashSet::new();
-
-        if let Ok(mut stmt) = conn.prepare(
+        let cross_installations = query_distinct_column_set(
+            conn,
             "SELECT installation_id
              FROM sessions
              WHERE installation_id IS NOT NULL AND installation_id != ''
              GROUP BY installation_id
              HAVING COUNT(DISTINCT username) > 1",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
-                for r in rows.flatten() {
-                    cross_installations.insert(r);
-                }
-            }
-        }
-
-        if let Ok(mut stmt) = conn.prepare(
+        );
+        let cross_usernames = query_distinct_column_set(
+            conn,
             "SELECT username
              FROM sessions
              WHERE installation_id IS NOT NULL AND installation_id != ''
              GROUP BY username
              HAVING COUNT(DISTINCT installation_id) > 1",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
-                for r in rows.flatten() {
-                    cross_usernames.insert(r);
-                }
-            }
-        }
-
+        );
         CrossUseSets {
             cross_installations,
             cross_usernames,
@@ -112,6 +111,7 @@ pub struct RiskInput<'a> {
     pub event_stats: EventStats,
     pub last_screenshot_at: Option<i64>,
     pub publisher_online: bool,
+    pub dedup_shot: bool,
     pub screenshot_interval_seconds: u64,
     pub cross_use_sets: &'a CrossUseSets,
     pub checksum_status: &'a str,
@@ -119,111 +119,80 @@ pub struct RiskInput<'a> {
     pub now_ms: i64,
 }
 
+fn push_flag(risks: &mut Vec<RiskFlag>, code: &'static str, level: &'static str, label: &'static str) {
+    risks.push(RiskFlag { code, level, label });
+}
+
+fn append_checksum_and_event_risks(input: &RiskInput<'_>, risks: &mut Vec<RiskFlag>) {
+    if input.checksum_status == "mismatch" {
+        push_flag(risks, "checksum_mismatch", "high", "检测到考生端被篡改/校验和不匹配");
+    } else if input.checksum_whitelist_active && input.checksum_status == "missing" {
+        push_flag(risks, "checksum_missing", "medium", "客户端未上报二进制校验和");
+    }
+    if input.event_stats.stealth_count > 0 {
+        push_flag(risks, "stealth_window", "high", "检测到防截屏/隐身作弊窗口");
+    }
+    if input.event_stats.ai_count > 0 {
+        push_flag(risks, "ai_detected", "high", "检测到疑似使用 AI 工具（流量/窗口）");
+    }
+}
+
+fn append_device_risks(device: &Value, risks: &mut Vec<RiskFlag>) {
+    if device
+        .get("displays")
+        .and_then(|val| val.as_array())
+        .is_some_and(|displays| displays.is_empty())
+    {
+        push_flag(risks, "empty_displays", "high", "显示器列表为空，疑似插件被篡改");
+    }
+    if device.get("webdriver").and_then(|val| val.as_bool()) == Some(true) {
+        push_flag(risks, "webdriver", "high", "自动化浏览器");
+    }
+    if device
+        .get("vm")
+        .and_then(|val| val.get("suspected"))
+        .and_then(|val| val.as_bool())
+        == Some(true)
+    {
+        push_flag(risks, "vm_suspected", "high", "考生端运行于疑似虚拟机环境");
+    }
+}
+
+fn append_session_health_risks(input: &RiskInput<'_>, risks: &mut Vec<RiskFlag>) {
+    let is_cross_installation = input
+        .installation_id
+        .is_some_and(|id| !id.is_empty() && input.cross_use_sets.cross_installations.contains(id));
+    let is_cross_username =
+        !input.username.is_empty() && input.cross_use_sets.cross_usernames.contains(input.username);
+    if is_cross_installation || is_cross_username {
+        push_flag(risks, "cross_device_or_account", "medium", "设备/账号交叉使用");
+    }
+    if input.event_stats.screen_stop_count > 0 {
+        push_flag(risks, "screen_stop", "medium", "屏幕共享曾中断");
+    }
+    if let Some(last_screenshot_at) = input.last_screenshot_at.filter(|_| input.publisher_online) {
+        let interval_secs = if input.screenshot_interval_seconds > 0 {
+            input.screenshot_interval_seconds as i64
+        } else {
+            15
+        };
+        let stall_secs = if input.dedup_shot {
+            (3 * interval_secs).max(150)
+        } else {
+            3 * interval_secs
+        };
+        if input.now_ms - last_screenshot_at > stall_secs * 1000 {
+            push_flag(risks, "screenshot_stalled", "medium", "截图中断");
+        }
+    }
+}
+
 pub fn compute_risk_flags(input: RiskInput<'_>) -> Vec<RiskFlag> {
     let mut risks = Vec::new();
-
-    if input.checksum_status == "mismatch" {
-        risks.push(RiskFlag {
-            code: "checksum_mismatch",
-            level: "high",
-            label: "检测到考生端被篡改/校验和不匹配",
-        });
-    } else if input.checksum_whitelist_active && input.checksum_status == "missing" {
-        risks.push(RiskFlag {
-            code: "checksum_missing",
-            level: "medium",
-            label: "客户端未上报二进制校验和",
-        });
-    }
-
-    if input.event_stats.stealth_count > 0 {
-        risks.push(RiskFlag {
-            code: "stealth_window",
-            level: "high",
-            label: "检测到防截屏/隐身作弊窗口",
-        });
-    }
-
-    if input.event_stats.ai_count > 0 {
-        risks.push(RiskFlag {
-            code: "ai_detected",
-            level: "high",
-            label: "检测到疑似使用 AI 工具（流量/窗口）",
-        });
-    }
-
+    append_checksum_and_event_risks(&input, &mut risks);
     if let Some(device) = input.device {
-        if let Some(displays) = device.get("displays").and_then(|v| v.as_array()) {
-            if displays.is_empty() {
-                risks.push(RiskFlag {
-                    code: "empty_displays",
-                    level: "high",
-                    label: "显示器列表为空，疑似插件被篡改",
-                });
-            }
-        }
-
-        if device.get("webdriver").and_then(|v| v.as_bool()) == Some(true) {
-            risks.push(RiskFlag {
-                code: "webdriver",
-                level: "high",
-                label: "自动化浏览器",
-            });
-        }
-
-        if device
-            .get("vm")
-            .and_then(|v| v.get("suspected"))
-            .and_then(|v| v.as_bool())
-            == Some(true)
-        {
-            risks.push(RiskFlag {
-                code: "vm_suspected",
-                level: "high",
-                label: "考生端运行于疑似虚拟机环境",
-            });
-        }
+        append_device_risks(device, &mut risks);
     }
-
-    let cross_inst = input
-        .installation_id
-        .map(|id| !id.is_empty() && input.cross_use_sets.cross_installations.contains(id))
-        .unwrap_or(false);
-    let cross_user =
-        !input.username.is_empty() && input.cross_use_sets.cross_usernames.contains(input.username);
-    if cross_inst || cross_user {
-        risks.push(RiskFlag {
-            code: "cross_device_or_account",
-            level: "medium",
-            label: "设备/账号交叉使用",
-        });
-    }
-
-    if input.event_stats.screen_stop_count > 0 {
-        risks.push(RiskFlag {
-            code: "screen_stop",
-            level: "medium",
-            label: "屏幕共享曾中断",
-        });
-    }
-
-    if input.publisher_online {
-        if let Some(last_shot) = input.last_screenshot_at {
-            let interval = if input.screenshot_interval_seconds > 0 {
-                input.screenshot_interval_seconds as i64
-            } else {
-                15
-            };
-            let threshold_ms = 3 * interval * 1000;
-            if input.now_ms - last_shot > threshold_ms {
-                risks.push(RiskFlag {
-                    code: "screenshot_stalled",
-                    level: "medium",
-                    label: "截图中断",
-                });
-            }
-        }
-    }
-
+    append_session_health_risks(&input, &mut risks);
     risks
 }

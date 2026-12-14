@@ -45,13 +45,22 @@ $distLinux = Join-Path $PSScriptRoot "dist\linux"
 $distMac = Join-Path $PSScriptRoot "dist\macos"
 New-Item -ItemType Directory -Force -Path $distWin | Out-Null
 
-Write-Host "=== [1/3 Windows] Running exam-server-rs tests & release build ===" -ForegroundColor Cyan
+if (Get-Command node -ErrorAction SilentlyContinue) {
+    node --check "$PSScriptRoot\exam-server-rs\public\admin\app.js"
+    if ($LASTEXITCODE -ne 0) { throw "admin app.js syntax check failed" }
+}
+
+Write-Host "=== [1/3 Windows] Running exam-server-rs clippy, tests & release build ===" -ForegroundColor Cyan
+cargo clippy --all-targets --manifest-path "$PSScriptRoot\exam-server-rs\Cargo.toml"
+if ($LASTEXITCODE -ne 0) { throw "exam-server-rs clippy failed" }
 cargo test --manifest-path "$PSScriptRoot\exam-server-rs\Cargo.toml"
 if ($LASTEXITCODE -ne 0) { throw "exam-server-rs tests failed" }
 cargo build --release --manifest-path "$PSScriptRoot\exam-server-rs\Cargo.toml"
 if ($LASTEXITCODE -ne 0) { throw "exam-server-rs release build failed" }
 
-Write-Host "=== [1/3 Windows] Running exam-client-rs tests & release build ===" -ForegroundColor Cyan
+Write-Host "=== [1/3 Windows] Running exam-client-rs clippy, tests & release build ===" -ForegroundColor Cyan
+cargo clippy --all-targets --manifest-path "$PSScriptRoot\exam-client-rs\Cargo.toml"
+if ($LASTEXITCODE -ne 0) { throw "exam-client-rs clippy failed" }
 cargo test --manifest-path "$PSScriptRoot\exam-client-rs\Cargo.toml"
 if ($LASTEXITCODE -ne 0) { throw "exam-client-rs tests failed" }
 cargo build --release --manifest-path "$PSScriptRoot\exam-client-rs\Cargo.toml"

@@ -4,11 +4,13 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DIST_DIR="$ROOT_DIR/dist/linux"
 
-echo "=== 1. Running exam-server-rs tests & Linux release build ==="
+echo "=== 1. Running exam-server-rs clippy, tests & Linux release build ==="
+cargo clippy --all-targets --manifest-path "$ROOT_DIR/exam-server-rs/Cargo.toml"
 cargo test --manifest-path "$ROOT_DIR/exam-server-rs/Cargo.toml"
 cargo build --release --manifest-path "$ROOT_DIR/exam-server-rs/Cargo.toml"
 
-echo "=== 2. Running exam-client-rs tests & Linux release build ==="
+echo "=== 2. Running exam-client-rs clippy, tests & Linux release build ==="
+cargo clippy --all-targets --manifest-path "$ROOT_DIR/exam-client-rs/Cargo.toml"
 cargo test --manifest-path "$ROOT_DIR/exam-client-rs/Cargo.toml"
 cargo build --release --manifest-path "$ROOT_DIR/exam-client-rs/Cargo.toml"
 

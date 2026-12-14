@@ -61,90 +61,86 @@ fn classify_interface(name: &str) -> &'static str {
     }
 }
 
-pub fn pick_public_host_from_list(override_host: &str, candidates: &[IfaceCandidate]) -> PublicHost {
+fn is_candidate_usable(candidate: &IfaceCandidate) -> bool {
+    if candidate.internal || virtual_iface_re().is_match(&candidate.name) {
+        return false;
+    }
+    if let Some(mac) = &candidate.mac {
+        let normalized_mac = mac.replace('-', ":").to_ascii_lowercase();
+        if normalized_mac == "00:00:00:00:00:00" {
+            return false;
+        }
+    }
+    !is_excluded_address(candidate.ip)
+}
+
+fn override_public_host(override_host: &str) -> Option<PublicHost> {
     let trimmed = override_host.trim();
-    if !trimmed.is_empty() {
-        return PublicHost {
-            address: trimmed.to_string(),
-            iface: None,
-            kind: "override".to_string(),
-        };
+    if trimmed.is_empty() {
+        return None;
     }
-
-    let mut ethernet = Vec::new();
-    let mut wlan = Vec::new();
-    let mut other = Vec::new();
-
-    for c in candidates {
-        if c.internal {
-            continue;
-        }
-        if virtual_iface_re().is_match(&c.name) {
-            continue;
-        }
-        if let Some(mac) = &c.mac {
-            let norm = mac.replace('-', ":").to_ascii_lowercase();
-            if norm == "00:00:00:00:00:00" {
-                continue;
-            }
-        }
-        if is_excluded_address(c.ip) {
-            continue;
-        }
-        let kind = classify_interface(&c.name);
-        let item = PublicHost {
-            address: c.ip.to_string(),
-            iface: Some(c.name.clone()),
-            kind: kind.to_string(),
-        };
-        match kind {
-            "ethernet" => ethernet.push(item),
-            "wlan" => wlan.push(item),
-            _ => other.push(item),
-        }
-    }
-
-    if let Some(first) = ethernet.into_iter().next() {
-        return first;
-    }
-    if let Some(first) = wlan.into_iter().next() {
-        return first;
-    }
-    if let Some(first) = other.into_iter().next() {
-        return first;
-    }
-    PublicHost {
-        address: "127.0.0.1".to_string(),
+    Some(PublicHost {
+        address: trimmed.to_string(),
         iface: None,
-        kind: "loopback".to_string(),
+        kind: "override".to_string(),
+    })
+}
+
+pub fn pick_public_host_from_list(override_host: &str, candidates: &[IfaceCandidate]) -> PublicHost {
+    if let Some(overridden) = override_public_host(override_host) {
+        return overridden;
     }
+
+    let mut ethernet_hosts = Vec::new();
+    let mut wlan_hosts = Vec::new();
+    let mut other_hosts = Vec::new();
+
+    for candidate in candidates.iter().filter(|entry| is_candidate_usable(entry)) {
+        let interface_kind = classify_interface(&candidate.name);
+        let public_host = PublicHost {
+            address: candidate.ip.to_string(),
+            iface: Some(candidate.name.clone()),
+            kind: interface_kind.to_string(),
+        };
+        match interface_kind {
+            "ethernet" => ethernet_hosts.push(public_host),
+            "wlan" => wlan_hosts.push(public_host),
+            _ => other_hosts.push(public_host),
+        }
+    }
+
+    ethernet_hosts
+        .into_iter()
+        .chain(wlan_hosts)
+        .chain(other_hosts)
+        .next()
+        .unwrap_or_else(|| PublicHost {
+            address: "127.0.0.1".to_string(),
+            iface: None,
+            kind: "loopback".to_string(),
+        })
 }
 
 pub fn pick_public_host(override_host: &str) -> PublicHost {
-    let trimmed = override_host.trim();
-    if !trimmed.is_empty() {
-        return PublicHost {
-            address: trimmed.to_string(),
-            iface: None,
-            kind: "override".to_string(),
-        };
+    if let Some(overridden) = override_public_host(override_host) {
+        return overridden;
     }
 
-    let mut list = Vec::new();
-    if let Ok(ifaces) = NetworkInterface::show() {
-        for iface in ifaces {
-            for addr in iface.addr {
-                if let Addr::V4(v4) = addr {
-                    list.push(IfaceCandidate {
-                        name: iface.name.clone(),
-                        ip: v4.ip,
-                        mac: iface.mac_addr.clone(),
-                        internal: v4.ip.is_loopback(),
+    let mut candidates = Vec::new();
+    if let Ok(interfaces) = NetworkInterface::show() {
+        for interface in interfaces {
+            for addr in interface.addr {
+                if let Addr::V4(ipv4_addr) = addr {
+                    candidates.push(IfaceCandidate {
+                        name: interface.name.clone(),
+                        ip: ipv4_addr.ip,
+                        mac: interface.mac_addr.clone(),
+                        internal: ipv4_addr.ip.is_loopback(),
                     });
                 }
             }
         }
     }
 
-    pick_public_host_from_list("", &list)
+    pick_public_host_from_list("", &candidates)
 }
