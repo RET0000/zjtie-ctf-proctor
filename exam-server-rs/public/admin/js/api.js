@@ -12,6 +12,7 @@ const DEFAULT_PREFS = {
   shotSortOrder: "desc",
   eventFilter: "all",
   shotFilter: "all",
+  liveQuality: "hd",
 };
 
 let onUnauthorizedCallback = () => {

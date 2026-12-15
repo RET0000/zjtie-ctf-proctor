@@ -1174,7 +1174,7 @@ impl WsHub {
 
     fn handle_viewer_json(&self, viewer_id: &str, conn_id: u64, message: &Value) {
         let message_type = message.get("type").and_then(|val| val.as_str()).unwrap_or("");
-        if !matches!(message_type, "answer" | "ice" | "select_display") {
+        if !matches!(message_type, "answer" | "ice" | "select_display" | "set_live_quality") {
             return;
         }
         let hub_state = self.state.lock().expect("ws hub mutex poisoned");

@@ -1,6 +1,45 @@
-import { apiFetch } from "./api.js";
+import { adminPrefs, apiFetch, updateAdminPrefs } from "./api.js";
 import { isLightboxOpen } from "./lightbox.js";
 import { createElement, isModalOpen, isTypingTarget } from "./ui.js";
+
+const LIVE_QUALITY_DEFS = [
+  { key: "sd", label: "流畅 720p" },
+  { key: "hd", label: "高清 1080p" },
+  { key: "uhd", label: "超清原画" },
+];
+
+function sendLiveQuality(liveCtx, quality) {
+  if (liveCtx.viewerSocket?.readyState === WebSocket.OPEN) {
+    liveCtx.viewerSocket.send(JSON.stringify({ type: "set_live_quality", quality }));
+  }
+}
+
+function buildLiveQualityToggle(liveCtx) {
+  const btnMap = new Map();
+  const wrap = createElement("div", { class: "view-toggle" });
+  const syncActive = () => {
+    for (const [key, btn] of btnMap.entries()) {
+      btn.classList.toggle("active", key === liveCtx.liveQuality);
+    }
+  };
+  for (const def of LIVE_QUALITY_DEFS) {
+    const btn = createElement("button", {
+      type: "button",
+      class: def.key === liveCtx.liveQuality ? "active" : "",
+      text: def.label,
+      onclick: () => {
+        liveCtx.liveQuality = def.key;
+        updateAdminPrefs({ liveQuality: def.key });
+        syncActive();
+        sendLiveQuality(liveCtx, def.key);
+      },
+    });
+    btnMap.set(def.key, btn);
+    wrap.appendChild(btn);
+  }
+  liveCtx.syncQualityUi = syncActive;
+  return wrap;
+}
 
 function buildInitialDisplays(device) {
   if (!Array.isArray(device.displays)) return [];
@@ -52,12 +91,15 @@ export function updateLiveMetricsUi(liveCtx) {
     : 1;
   const fps = liveCtx.frameTimestamps.length > 0 ? liveCtx.frameTimestamps.length / spanSec : 0;
   const isStalled = liveCtx.sessionStatus !== "ended" && lagSec > 5;
+  const resPrefix = liveCtx.frameWidth > 0 && liveCtx.frameHeight > 0
+    ? `${liveCtx.frameWidth}×${liveCtx.frameHeight} · `
+    : "";
   liveCtx.videoMetricsEl.hidden = false;
   liveCtx.videoMetricsEl.classList.toggle("stalled", isStalled);
   liveCtx.videoBox.classList.toggle("stalled", isStalled);
   liveCtx.videoMetricsEl.textContent = isStalled
     ? `⚠ 画面卡顿 · ${lagSec.toFixed(1)}s 无新帧`
-    : `${fps.toFixed(1)} fps · ${lagSec.toFixed(1)}s 前`;
+    : `${resPrefix}${fps.toFixed(1)} fps · ${lagSec.toFixed(1)}s 前`;
 }
 
 function recordLiveFrame(liveCtx) {
@@ -71,16 +113,26 @@ function recordLiveFrame(liveCtx) {
 
 function trackWebRtcVideoFrames(liveCtx) {
   const videoEl = liveCtx.videoEl;
+  const captureVideoDims = () => {
+    if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+      liveCtx.frameWidth = videoEl.videoWidth;
+      liveCtx.frameHeight = videoEl.videoHeight;
+    }
+  };
   if (typeof videoEl.requestVideoFrameCallback === "function") {
     const onFrame = () => {
       if (liveCtx.closed || videoEl.hidden || !videoEl.srcObject) return;
+      captureVideoDims();
       recordLiveFrame(liveCtx);
       videoEl.requestVideoFrameCallback(onFrame);
     };
     videoEl.requestVideoFrameCallback(onFrame);
   } else {
     videoEl.ontimeupdate = () => {
-      if (!liveCtx.closed && !videoEl.hidden && videoEl.srcObject) recordLiveFrame(liveCtx);
+      if (!liveCtx.closed && !videoEl.hidden && videoEl.srcObject) {
+        captureVideoDims();
+        recordLiveFrame(liveCtx);
+      }
     };
   }
 }
@@ -179,6 +231,7 @@ async function handleViewerSignalingMessage(liveCtx, msg, pendingIce) {
   if (msg.type === "auth_ok") {
     liveCtx.reconnectAttempt = 0;
     liveCtx.videoStatus.textContent = "等待考生端推流…";
+    sendLiveQuality(liveCtx, liveCtx.liveQuality);
   } else if (msg.type === "publisher_offline") {
     liveCtx.videoStatus.textContent = "考生端当前离线";
   } else if (msg.type === "publisher_online") {
@@ -307,6 +360,27 @@ export function bindDetailFullscreenHotkeys(liveCtx) {
   };
 }
 
+function attachLiveMediaListeners(liveCtx, displaySwitcherEl) {
+  liveCtx.renderDisplaySwitcher = () => {
+    renderDisplaySwitcherBar(displaySwitcherEl, liveCtx.availableDisplays, liveCtx.selectedDisplayIndex, (idx) => {
+      liveCtx.selectedDisplayIndex = idx;
+      liveCtx.renderDisplaySwitcher();
+      if (liveCtx.viewerSocket?.readyState === WebSocket.OPEN) {
+        liveCtx.viewerSocket.send(JSON.stringify({ type: "select_display", displayIndex: idx }));
+        liveCtx.videoStatus.textContent = idx === null ? "正在切换到全部屏幕…" : `正在切换到屏幕 ${idx + 1}…`;
+      }
+    });
+  };
+  liveCtx.liveImgEl.addEventListener("load", () => {
+    if (liveCtx.liveImgEl.naturalWidth > 0 && liveCtx.liveImgEl.naturalHeight > 0) {
+      liveCtx.frameWidth = liveCtx.liveImgEl.naturalWidth;
+      liveCtx.frameHeight = liveCtx.liveImgEl.naturalHeight;
+      updateLiveMetricsUi(liveCtx);
+    }
+  });
+  liveCtx.renderDisplaySwitcher();
+}
+
 export function createDetailLiveContext(session, device, reconnectBtn) {
   const videoEl = createElement("video", { autoplay: "", muted: "", playsinline: "" });
   const liveImgEl = createElement("img", { alt: "实时屏幕画面", hidden: "" });
@@ -318,28 +392,21 @@ export function createDetailLiveContext(session, device, reconnectBtn) {
     type: "button", class: "btn btn-secondary btn-sm", text: "全屏观看 (F)",
     onclick: () => toggleLiveFullscreen(videoBox),
   });
+  const savedQuality = ["sd", "hd", "uhd"].includes(adminPrefs.liveQuality) ? adminPrefs.liveQuality : "hd";
   const liveCtx = {
     closed: false, sessionId: session.id, sessionStatus: session.status, meta: null,
     peerConnection: null, viewerSocket: null, liveObjectUrl: null,
     reconnectAttempt: 0, reconnectTimer: null, frameTimestamps: [], lastFrameAt: 0, hasReceivedFrame: false,
+    frameWidth: 0, frameHeight: 0, liveQuality: savedQuality,
     videoEl, liveImgEl, videoStatus, videoMetricsEl, videoBox, fullscreenBtn,
     availableDisplays: buildInitialDisplays(device), selectedDisplayIndex: null,
-    renderDisplaySwitcher() {
-      renderDisplaySwitcherBar(displaySwitcherEl, liveCtx.availableDisplays, liveCtx.selectedDisplayIndex, (idx) => {
-        liveCtx.selectedDisplayIndex = idx;
-        liveCtx.renderDisplaySwitcher();
-        if (liveCtx.viewerSocket?.readyState === WebSocket.OPEN) {
-          liveCtx.viewerSocket.send(JSON.stringify({ type: "select_display", displayIndex: idx }));
-          liveCtx.videoStatus.textContent = idx === null ? "正在切换到全部屏幕…" : `正在切换到屏幕 ${idx + 1}…`;
-        }
-      });
-    },
   };
-  liveCtx.renderDisplaySwitcher();
+  attachLiveMediaListeners(liveCtx, displaySwitcherEl);
+  const qualityToggle = buildLiveQualityToggle(liveCtx);
   const liveCard = createElement("div", { class: "card" }, [
     createElement("div", { class: "section-bar" }, [
       createElement("h2", { class: "section-title", text: "实时屏幕画面" }),
-      createElement("div", { class: "section-actions" }, [fullscreenBtn, reconnectBtn]),
+      createElement("div", { class: "section-actions" }, [qualityToggle, fullscreenBtn, reconnectBtn]),
     ]),
     displaySwitcherEl,
     videoBox,

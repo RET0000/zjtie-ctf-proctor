@@ -1,6 +1,6 @@
 use crate::capture::{
     capture_live_frame_jpeg, capture_periodic_screenshot_with_diff, capture_screenshot_jpeg,
-    list_display_rects, PeriodicCaptureOutcome, THUMB_PIXELS,
+    list_display_rects, LiveQualityPreset, PeriodicCaptureOutcome, THUMB_PIXELS,
 };
 use crate::core::now_ms;
 use crate::integrity::{compute_integrity_proof, compute_self_chunk_proof, recompute_current_sha256};
@@ -159,6 +159,7 @@ struct PublisherSessionState<'a> {
     viewers: HashSet<String>,
     last_live_sent_at: Instant,
     selected_display: Option<usize>,
+    live_quality: LiveQualityPreset,
     last_rehash_at: Instant,
     cached_live_sha: String,
     auth_deadline: Instant,
@@ -218,6 +219,7 @@ impl<'a> PublisherSessionState<'a> {
             viewers: HashSet::new(),
             last_live_sent_at: now - Duration::from_secs(5),
             selected_display: None,
+            live_quality: LiveQualityPreset::Hd,
             last_rehash_at: now,
             cached_live_sha: initial_sha,
             auth_deadline: now + Duration::from_secs(15),
@@ -372,15 +374,18 @@ impl<'a> PublisherSessionState<'a> {
 
     async fn send_live_frame_if_due(&mut self, ws_sink: &mut PublisherSink, now: Instant) -> bool {
         let blocked_by_legacy_ack = !self.server_binary_live && self.awaiting_ack_since.is_some();
+        let min_interval = Duration::from_millis(self.live_quality.min_interval_ms());
         if self.viewers.is_empty()
             || blocked_by_legacy_ack
-            || now.duration_since(self.last_live_sent_at) < Duration::from_millis(400)
+            || now.duration_since(self.last_live_sent_at) < min_interval
         {
             return true;
         }
         self.last_live_sent_at = now;
         let target_display = self.selected_display;
-        let capture_result = tokio::task::spawn_blocking(move || capture_live_frame_jpeg(target_display)).await;
+        let target_quality = self.live_quality;
+        let capture_result =
+            tokio::task::spawn_blocking(move || capture_live_frame_jpeg(target_display, target_quality)).await;
         if let Ok(Ok(jpeg)) = capture_result {
             let captured_at = now_ms();
             if self.server_binary_live {
@@ -415,9 +420,10 @@ impl<'a> PublisherSessionState<'a> {
 
     async fn send_display_list(&self, ws_sink: &mut PublisherSink, viewer_id: Option<&str>) {
         let displays = list_display_rects();
+        let quality = self.live_quality.as_str();
         let display_msg = match viewer_id {
-            Some(id) => json!({ "type": "display_list", "viewerId": id, "displays": displays, "selected": self.selected_display }),
-            None => json!({ "type": "display_list", "displays": displays, "selected": self.selected_display }),
+            Some(id) => json!({ "type": "display_list", "viewerId": id, "displays": displays, "selected": self.selected_display, "liveQuality": quality }),
+            None => json!({ "type": "display_list", "displays": displays, "selected": self.selected_display, "liveQuality": quality }),
         };
         let _ = send_json_message(ws_sink, &display_msg).await;
     }
@@ -526,6 +532,7 @@ impl<'a> PublisherSessionState<'a> {
             "screenshot_error" => self.handle_screenshot_error(&parsed_msg),
             "viewer_ready" => self.handle_viewer_ready(&parsed_msg, ws_sink).await,
             "select_display" => self.handle_select_display(&parsed_msg, ws_sink).await,
+            "set_live_quality" => self.handle_set_live_quality(&parsed_msg, ws_sink).await,
             "viewer_left" => self.handle_viewer_left(&parsed_msg),
             "server_unavailable" => return false,
             "error" => {
@@ -575,6 +582,13 @@ impl<'a> PublisherSessionState<'a> {
         let displays = list_display_rects();
         let requested = parsed_msg.get("displayIndex").and_then(|val| val.as_u64()).map(|idx| idx as usize);
         self.selected_display = requested.filter(|&idx| idx < displays.len());
+        self.last_live_sent_at = Instant::now() - Duration::from_secs(5);
+        self.send_display_list(ws_sink, None).await;
+    }
+
+    async fn handle_set_live_quality(&mut self, parsed_msg: &Value, ws_sink: &mut PublisherSink) {
+        let requested = parsed_msg.get("quality").and_then(|val| val.as_str()).unwrap_or("hd");
+        self.live_quality = LiveQualityPreset::from_str_lossy(requested);
         self.last_live_sent_at = Instant::now() - Duration::from_secs(5);
         self.send_display_list(ws_sink, None).await;
     }

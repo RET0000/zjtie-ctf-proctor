@@ -5,7 +5,8 @@ use serde::Serialize;
 use std::io::Cursor;
 use std::time::Duration;
 
-const MAX_PIXELS: f64 = 2_073_600.0; // 1920 * 1080
+const SCREENSHOT_MAX_PIXELS: f64 = 3_686_400.0; // 2560 * 1440
+const SCREENSHOT_JPEG_QUALITY: u8 = 82;
 const MAX_SCREENSHOT_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(windows)]
 const MAX_CAPTURE_DIM: i32 = 16_384;
@@ -14,6 +15,55 @@ pub const THUMB_HEIGHT: u32 = 18;
 pub const THUMB_PIXELS: usize = (THUMB_WIDTH * THUMB_HEIGHT) as usize;
 pub const STATIC_DIFF_MAD_THRESHOLD: f32 = 2.0;
 pub const DEDUP_KEEPALIVE_SECS: u64 = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveQualityPreset {
+    Sd,
+    Hd,
+    Uhd,
+}
+
+impl LiveQualityPreset {
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "sd" | "720p" => Self::Sd,
+            "uhd" | "original" | "2k" => Self::Uhd,
+            _ => Self::Hd,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sd => "sd",
+            Self::Hd => "hd",
+            Self::Uhd => "uhd",
+        }
+    }
+
+    pub fn max_pixels(self) -> f64 {
+        match self {
+            Self::Sd => 921_600.0,    // 1280 * 720
+            Self::Hd => 2_073_600.0,  // 1920 * 1080
+            Self::Uhd => 3_686_400.0, // 2560 * 1440 (1080p/2K native)
+        }
+    }
+
+    pub fn jpeg_quality(self) -> u8 {
+        match self {
+            Self::Sd => 66,
+            Self::Hd => 78,
+            Self::Uhd => 86,
+        }
+    }
+
+    pub fn min_interval_ms(self) -> u64 {
+        match self {
+            Self::Sd => 350,
+            Self::Hd => 400,
+            Self::Uhd => 500,
+        }
+    }
+}
 
 #[cfg_attr(windows, allow(dead_code))]
 struct TempFileGuard(std::path::PathBuf);
@@ -563,6 +613,14 @@ pub fn capture_full_screen_rgb() -> Result<CapturedScreen, String> {
     capture_display_rgb(None)
 }
 
+fn encode_rgb_jpeg(image_buf: &ImageBuffer<Rgb<u8>, Vec<u8>>, quality: u8) -> Result<Vec<u8>, String> {
+    let mut jpeg_buffer = Cursor::new(Vec::new());
+    JpegEncoder::new_with_quality(&mut jpeg_buffer, quality)
+        .encode_image(image_buf)
+        .map_err(|err| format!("JPEG 编码失败: {err}"))?;
+    Ok(jpeg_buffer.into_inner())
+}
+
 pub fn encode_jpeg_scaled(
     screen: &CapturedScreen,
     max_pixels: f64,
@@ -580,16 +638,15 @@ pub fn encode_jpeg_scaled(
         let scale = (max_pixels / total_pixels).sqrt();
         let target_width = ((screen.width as f64) * scale).round().max(1.0) as u32;
         let target_height = ((screen.height as f64) * scale).round().max(1.0) as u32;
-        image::imageops::resize(&source_img, target_width, target_height, FilterType::Triangle)
+        image::imageops::resize(&source_img, target_width, target_height, FilterType::CatmullRom)
     } else {
         source_img
     };
 
-    let mut jpeg_buffer = Cursor::new(Vec::new());
-    JpegEncoder::new_with_quality(&mut jpeg_buffer, quality)
-        .encode_image(&scaled_img)
-        .map_err(|err| format!("JPEG 编码失败: {err}"))?;
-    let bytes = jpeg_buffer.into_inner();
+    let mut bytes = encode_rgb_jpeg(&scaled_img, quality)?;
+    if bytes.len() > MAX_SCREENSHOT_BYTES && quality > 60 {
+        bytes = encode_rgb_jpeg(&scaled_img, quality.saturating_sub(14).max(58))?;
+    }
     if bytes.is_empty() || bytes.len() > MAX_SCREENSHOT_BYTES {
         return Err("截图大小超出限制".to_string());
     }
@@ -661,7 +718,7 @@ pub fn capture_periodic_screenshot_with_diff(
     if !should_upload {
         return Ok(PeriodicCaptureOutcome::SkippedStatic);
     }
-    let jpeg = encode_jpeg_scaled(&screen, MAX_PIXELS, 72)?;
+    let jpeg = encode_jpeg_scaled(&screen, SCREENSHOT_MAX_PIXELS, SCREENSHOT_JPEG_QUALITY)?;
     Ok(PeriodicCaptureOutcome::Changed {
         jpeg,
         thumb: Box::new(thumb),
@@ -670,13 +727,13 @@ pub fn capture_periodic_screenshot_with_diff(
 
 pub fn capture_screenshot_jpeg() -> Result<(Vec<u8>, u32, u32), String> {
     let screen = capture_full_screen_rgb()?;
-    let jpeg = encode_jpeg_scaled(&screen, MAX_PIXELS, 72)?;
+    let jpeg = encode_jpeg_scaled(&screen, SCREENSHOT_MAX_PIXELS, SCREENSHOT_JPEG_QUALITY)?;
     Ok((jpeg, screen.width, screen.height))
 }
 
-pub fn capture_live_frame_jpeg(display_index: Option<usize>) -> Result<Vec<u8>, String> {
+pub fn capture_live_frame_jpeg(display_index: Option<usize>, quality: LiveQualityPreset) -> Result<Vec<u8>, String> {
     let screen = capture_display_rgb(display_index)?;
-    encode_jpeg_scaled(&screen, 921_600.0, 58)
+    encode_jpeg_scaled(&screen, quality.max_pixels(), quality.jpeg_quality())
 }
 
 #[cfg(test)]
@@ -690,9 +747,19 @@ mod tests {
             height: 180,
             rgb: vec![120u8; 320 * 180 * 3],
         };
-        let jpeg = encode_jpeg_scaled(&screen, MAX_PIXELS, 72).unwrap();
+        let jpeg = encode_jpeg_scaled(&screen, SCREENSHOT_MAX_PIXELS, SCREENSHOT_JPEG_QUALITY).unwrap();
         assert!(jpeg.len() > 100);
         assert_eq!(&jpeg[0..2], &[0xff, 0xd8]);
+    }
+
+    #[test]
+    fn test_live_quality_presets_and_1080p_passthrough() {
+        assert_eq!(LiveQualityPreset::from_str_lossy("sd"), LiveQualityPreset::Sd);
+        assert_eq!(LiveQualityPreset::from_str_lossy("uhd"), LiveQualityPreset::Uhd);
+        assert_eq!(LiveQualityPreset::from_str_lossy("unknown"), LiveQualityPreset::Hd);
+        assert!(LiveQualityPreset::Hd.max_pixels() >= 1920.0 * 1080.0);
+        assert!(LiveQualityPreset::Uhd.max_pixels() >= 2560.0 * 1440.0);
+        assert!(LiveQualityPreset::Hd.jpeg_quality() >= 75);
     }
 
     #[test]

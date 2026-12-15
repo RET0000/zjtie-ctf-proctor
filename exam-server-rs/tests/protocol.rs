@@ -1069,6 +1069,12 @@ async fn test_binary_live_frame_forwarding_and_legacy_viewer_fallback() {
     assert_eq!(legacy_msg["capturedAt"], captured_at);
     assert_eq!(BASE64_STD.decode(legacy_msg["data"].as_str().unwrap()).unwrap(), jpeg);
 
+    // Viewer can request live stream quality preset and server forwards it to publisher.
+    ws_send_json(&mut modern_viewer, json!({ "type": "set_live_quality", "quality": "uhd" })).await;
+    let quality_req = ws_next_json(&mut pub_ws).await;
+    assert_eq!(quality_req["type"], "set_live_quality");
+    assert_eq!(quality_req["quality"], "uhd");
+
     // Screenshot binary frames still work cleanly alongside binary live frames.
     send_shot_and_expect_ack(&mut pub_ws, 0, &jpeg).await;
 
