@@ -8,10 +8,10 @@ use crate::device::{app_data_dir, build_device_payload, compute_fingerprint, Sys
 use crate::integrity::{normalize_sha256, BinaryIntegrity};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::PathBuf;
+mod spool;
+use spool::EventSpool;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -76,6 +76,16 @@ impl Default for CaptureTelemetry {
 }
 
 #[derive(Debug, Clone)]
+pub struct ViolationWarning {
+    pub warning_id: String,
+    pub reason: String,
+    pub severity: String,
+    pub proctor_name: String,
+    pub issued_at: i64,
+    pub acknowledged: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct MonitorSnapshot {
     pub running: bool,
     pub ended: bool,
@@ -85,6 +95,8 @@ pub struct MonitorSnapshot {
     pub foreground_label: String,
     pub server_sha256: String,
     pub checksum_status: String,
+    pub warnings: Arc<Vec<ViolationWarning>>,
+    pub policy: Option<Arc<RemotePolicy>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,7 +123,7 @@ struct MonitorInner {
     integrity: BinaryIntegrity,
     server_sha256: String,
     checksum_status: String,
-    policy: Option<RemotePolicy>,
+    policy: Option<Arc<RemotePolicy>>,
     local_session_id: String,
     running: bool,
     ended: bool,
@@ -120,10 +132,11 @@ struct MonitorInner {
     last_switch_at: i64,
     last_ai_burst_at: i64,
     foreground_label: String,
-    pending_events: VecDeque<PendingEventRecord>,
-    spool_path: PathBuf,
+    pending_events: EventSpool,
     telemetry: CaptureTelemetry,
     burst_tx: Option<mpsc::UnboundedSender<BurstTrigger>>,
+    warning_ack_tx: Option<mpsc::UnboundedSender<String>>,
+    warnings: Arc<Vec<ViolationWarning>>,
     upload_backoff_until: i64,
     uploading: bool,
 }
@@ -230,103 +243,6 @@ fn default_spool_path() -> PathBuf {
     app_data_dir().join("pending-events.jsonl")
 }
 
-fn trim_spool_records(
-    spool: &mut VecDeque<PendingEventRecord>,
-    max_events: usize,
-    max_bytes: usize,
-) -> bool {
-    let mut trimmed = false;
-    while spool.len() > max_events {
-        spool.pop_front();
-        trimmed = true;
-    }
-    let mut total_bytes: usize = spool
-        .iter()
-        .map(|rec| serde_json::to_string(rec).map(|s| s.len() + 1).unwrap_or(0))
-        .sum();
-    while total_bytes > max_bytes && spool.len() > 1 {
-        if let Some(evicted) = spool.pop_front() {
-            let evicted_len = serde_json::to_string(&evicted).map(|s| s.len() + 1).unwrap_or(0);
-            total_bytes = total_bytes.saturating_sub(evicted_len);
-            trimmed = true;
-        }
-    }
-    trimmed
-}
-
-fn load_spool_from_disk(path: &Path) -> VecDeque<PendingEventRecord> {
-    let Ok(content) = fs::read_to_string(path) else {
-        return VecDeque::new();
-    };
-    let mut spool = VecDeque::new();
-    for line in content.lines() {
-        let trimmed_line = line.trim();
-        if trimmed_line.is_empty() {
-            continue;
-        }
-        if let Ok(record) = serde_json::from_str::<PendingEventRecord>(trimmed_line)
-            && !record.remote_session_id.is_empty()
-            && !record.remote_token.is_empty()
-        {
-            spool.push_back(record);
-        }
-    }
-    if trim_spool_records(&mut spool, MAX_SPOOL_EVENTS, MAX_SPOOL_BYTES) {
-        rewrite_spool_file(path, &spool);
-    }
-    spool
-}
-
-fn rewrite_spool_file(path: &Path, spool: &VecDeque<PendingEventRecord>) {
-    if spool.is_empty() {
-        let _ = fs::remove_file(path);
-        return;
-    }
-    if let Some(parent_dir) = path.parent() {
-        let _ = fs::create_dir_all(parent_dir);
-    }
-    let mut serialized = String::new();
-    for record in spool {
-        if let Ok(line) = serde_json::to_string(record) {
-            serialized.push_str(&line);
-            serialized.push('\n');
-        }
-    }
-    let tmp_path = path.with_extension("jsonl.tmp");
-    if fs::write(&tmp_path, serialized.as_bytes()).is_ok() {
-        if fs::rename(&tmp_path, path).is_err() {
-            let _ = fs::write(path, serialized.as_bytes());
-            let _ = fs::remove_file(&tmp_path);
-        }
-    } else {
-        let _ = fs::write(path, serialized.as_bytes());
-    }
-}
-
-fn persist_appended_records(
-    path: &Path,
-    new_records: &[PendingEventRecord],
-    needs_rewrite: bool,
-    spool: &VecDeque<PendingEventRecord>,
-) {
-    let existing_size = fs::metadata(path).map(|meta| meta.len() as usize).unwrap_or(0);
-    if needs_rewrite || existing_size >= MAX_SPOOL_BYTES {
-        rewrite_spool_file(path, spool);
-        return;
-    }
-    if let Some(parent_dir) = path.parent() {
-        let _ = fs::create_dir_all(parent_dir);
-    }
-    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
-        return;
-    };
-    for record in new_records {
-        if let Ok(line) = serde_json::to_string(record) {
-            let _ = writeln!(file, "{line}");
-        }
-    }
-}
-
 fn enqueue_pending_event(state: &mut MonitorInner, event: ProctorEvent) {
     let Some(remote) = state.remote.as_ref() else {
         return;
@@ -337,9 +253,7 @@ fn enqueue_pending_event(state: &mut MonitorInner, event: ProctorEvent) {
         remote_token: remote.token.clone(),
         event,
     };
-    state.pending_events.push_back(record.clone());
-    let trimmed = trim_spool_records(&mut state.pending_events, MAX_SPOOL_EVENTS, MAX_SPOOL_BYTES);
-    persist_appended_records(&state.spool_path, &[record], trimmed, &state.pending_events);
+    state.pending_events.append(record);
 }
 
 impl ProctorMonitor {
@@ -362,7 +276,7 @@ impl ProctorMonitor {
             .no_proxy()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        let restored_events = load_spool_from_disk(&spool_path);
+        let restored_events = EventSpool::open(spool_path);
         Self {
             inner: Arc::new(Mutex::new(MonitorInner {
                 deployment,
@@ -380,9 +294,10 @@ impl ProctorMonitor {
                 last_ai_burst_at: 0,
                 foreground_label: String::new(),
                 pending_events: restored_events,
-                spool_path,
                 telemetry: CaptureTelemetry::default(),
                 burst_tx: None,
+                warning_ack_tx: None,
+                warnings: Arc::default(),
                 upload_backoff_until: 0,
                 uploading: false,
             })),
@@ -445,11 +360,54 @@ impl ProctorMonitor {
     }
 
     pub fn update_deployment(&self, deployment: DeploymentConfig) {
-        self.inner.lock().unwrap().deployment = deployment;
+        let mut state = self.inner.lock().unwrap();
+        if state.deployment.server_url != deployment.server_url
+            || state.deployment.expected_server_sha256 != deployment.expected_server_sha256
+        {
+            state.policy = None;
+            state.server_sha256.clear();
+        }
+        state.deployment = deployment;
     }
 
     pub fn set_burst_sender(&self, tx: Option<mpsc::UnboundedSender<BurstTrigger>>) {
         self.inner.lock().unwrap().burst_tx = tx;
+    }
+
+    pub fn set_warning_ack_sender(&self, tx: Option<mpsc::UnboundedSender<String>>) {
+        self.inner.lock().unwrap().warning_ack_tx = tx;
+    }
+
+    pub fn push_violation_warning(&self, warning: ViolationWarning) {
+        let mut state = self.inner.lock().unwrap();
+        if state
+            .warnings
+            .iter()
+            .any(|existing| existing.warning_id == warning.warning_id)
+        {
+            return;
+        }
+        let warnings = Arc::make_mut(&mut state.warnings);
+        warnings.push(warning);
+        if warnings.len() > 50 {
+            let drain_count = warnings.len() - 50;
+            warnings.drain(0..drain_count);
+        }
+    }
+
+    pub fn acknowledge_violation_warning(&self, warning_id: &str) {
+        let ack_tx = {
+            let mut state = self.inner.lock().unwrap();
+            for item in Arc::make_mut(&mut state.warnings) {
+                if item.warning_id == warning_id {
+                    item.acknowledged = true;
+                }
+            }
+            state.warning_ack_tx.clone()
+        };
+        if let Some(tx) = ack_tx {
+            let _ = tx.send(warning_id.to_string());
+        }
     }
 
     pub fn set_foreground_label(&self, label: String) {
@@ -457,7 +415,7 @@ impl ProctorMonitor {
     }
 
     pub fn get_policy(&self) -> Option<RemotePolicy> {
-        self.inner.lock().unwrap().policy.clone()
+        self.inner.lock().unwrap().policy.as_deref().cloned()
     }
 
     pub fn get_remote(&self) -> Option<RemoteSession> {
@@ -484,6 +442,8 @@ impl ProctorMonitor {
             foreground_label: state.foreground_label.clone(),
             server_sha256: state.server_sha256.clone(),
             checksum_status: state.checksum_status.clone(),
+            warnings: state.warnings.clone(),
+            policy: state.policy.clone(),
         }
     }
 
@@ -542,7 +502,7 @@ impl ProctorMonitor {
             state.telemetry.interval_secs = policy.screenshot_interval_seconds;
             state.url = safe_url(&policy.exam_url);
             state.server_sha256 = server_sha256;
-            state.policy = Some(policy.clone());
+            state.policy = Some(Arc::new(policy.clone()));
         }
         let _ = self.refresh_rules_if_needed(rules_version).await;
         Ok(policy)
@@ -601,6 +561,7 @@ impl ProctorMonitor {
         state.telemetry.shot_count = 0;
         state.telemetry.last_shot_at = None;
         state.telemetry.last_error.clear();
+        state.warnings = Arc::default();
     }
 
     pub async fn start_session(
@@ -693,7 +654,7 @@ impl ProctorMonitor {
         if state.uploading || now_ms() < state.upload_backoff_until {
             return None;
         }
-        let head = state.pending_events.front()?;
+        let head = state.pending_events.iter().next()?;
         let server_url = head.server_url.clone();
         let remote_session_id = head.remote_session_id.clone();
         let remote_token = head.remote_token.clone();
@@ -729,24 +690,15 @@ impl ProctorMonitor {
             .as_ref()
             .is_some_and(|remote| state.running && !state.ended && remote.id == batch_session_id);
         if drop_stale_session && !is_active_session {
-            let before_len = state.pending_events.len();
-            state.pending_events.retain(|rec| rec.remote_session_id != batch_session_id);
-            rewrite_spool_file(&state.spool_path, &state.pending_events);
-            return Ok(state.pending_events.len() < before_len);
+            return Ok(state.pending_events.retain(|rec| rec.remote_session_id != batch_session_id));
         }
         if let Some(err) = upload_error {
             state.upload_backoff_until = now_ms() + 10_000;
             return Err(err);
         }
-        let before_len = state.pending_events.len();
-        state.pending_events.retain(|rec| {
+        Ok(state.pending_events.retain(|rec| {
             !(rec.remote_session_id == batch_session_id && acknowledged_ids.contains(&rec.event.id))
-        });
-        let progressed = state.pending_events.len() < before_len;
-        if progressed {
-            rewrite_spool_file(&state.spool_path, &state.pending_events);
-        }
-        Ok(progressed)
+        }))
     }
 
     pub async fn flush_events(&self) -> Result<(), String> {
@@ -844,6 +796,36 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_share_unchanged_data_and_preserve_previous_state() {
+        let monitor = test_monitor(std::env::temp_dir().join(Uuid::new_v4().to_string()));
+        {
+            let mut state = monitor.inner.lock().unwrap();
+            state.server_sha256 = "a".repeat(64);
+            state.policy = Some(Arc::new(serde_json::from_value(json!({
+                "enabled": true, "examUrl": "http://localhost/"
+            })).unwrap()));
+        }
+        monitor.push_violation_warning(ViolationWarning {
+            warning_id: "w1".into(), reason: "test".into(), severity: "warning".into(),
+            proctor_name: "test".into(), issued_at: 0, acknowledged: false,
+        });
+        let before = monitor.snapshot();
+        let after = monitor.snapshot();
+        assert!(Arc::ptr_eq(&before.warnings, &after.warnings));
+        assert!(Arc::ptr_eq(before.policy.as_ref().unwrap(), after.policy.as_ref().unwrap()));
+        monitor.acknowledge_violation_warning("w1");
+        assert!(!before.warnings[0].acknowledged);
+        assert!(monitor.snapshot().warnings[0].acknowledged);
+        let mut config = monitor.get_deployment();
+        monitor.update_deployment(config.clone());
+        assert!(monitor.snapshot().policy.is_some());
+        config.server_url = "http://localhost:9000".into();
+        monitor.update_deployment(config);
+        assert!(monitor.snapshot().policy.is_none());
+        assert!(monitor.snapshot().server_sha256.is_empty());
+    }
+
+    #[test]
     fn event_spool_persists_reloads_and_compacts_on_ack() {
         let spool_path = std::env::temp_dir().join(format!("exam-spool-test-{}.jsonl", Uuid::new_v4()));
         let monitor = test_monitor(spool_path.clone());
@@ -875,23 +857,4 @@ mod tests {
         assert!(!spool_path.exists());
     }
 
-    #[test]
-    fn event_spool_enforces_count_and_byte_limits() {
-        let mut spool = VecDeque::new();
-        for idx in 0..10 {
-            spool.push_back(PendingEventRecord {
-                server_url: "http://127.0.0.1:8787".to_string(),
-                remote_session_id: "sess-cap".to_string(),
-                remote_token: "tok".to_string(),
-                event: build_proctor_event("loc", "http://exam.local/", "navigation", "info", &format!("evt-{idx}"), idx),
-            });
-        }
-        assert!(trim_spool_records(&mut spool, 4, 1024 * 1024));
-        assert_eq!(spool.len(), 4);
-        assert_eq!(spool.front().unwrap().event.detail, "evt-6");
-
-        assert!(trim_spool_records(&mut spool, 4, 300));
-        assert!(spool.len() < 4);
-        assert_eq!(spool.back().unwrap().event.detail, "evt-9");
-    }
 }

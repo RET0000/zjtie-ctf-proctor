@@ -386,3 +386,12 @@ pub fn open_url_in_browser(url: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+pub fn play_warning_beep(severe: bool) {
+    use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONWARNING};
+
+    unsafe {
+        MessageBeep(if severe { MB_ICONERROR } else { MB_ICONWARNING });
+    }
+}

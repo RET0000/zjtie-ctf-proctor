@@ -49,6 +49,8 @@ const EVENT_NAME_TABLE: &[(&str, &str)] = &[
     ("ai_monitor", "AI 流量检测已启动"),
     ("stealth_window", "检测到防截屏/隐身窗口工具"),
     ("checksum_mismatch", "客户端校验和异常"),
+    ("proctor_warning", "监考老师发出违规警告"),
+    ("proctor_warning_ack", "考生已确认违规警告"),
 ];
 
 pub fn event_name(evt_type: &str) -> &'static str {
@@ -79,6 +81,7 @@ pub fn is_warning_type(evt_type: &str) -> bool {
             | "ai_window"
             | "stealth_window"
             | "checksum_mismatch"
+            | "proctor_warning"
     )
 }
 

@@ -764,47 +764,22 @@ mod tests {
 
     #[test]
     fn test_static_screen_diff_dedup_and_keepalive() {
-        let screen_a = CapturedScreen {
-            width: 320,
-            height: 180,
-            rgb: vec![100u8; 320 * 180 * 3],
-        };
-        let mut screen_slightly_changed = CapturedScreen {
-            width: 320,
-            height: 180,
-            rgb: vec![101u8; 320 * 180 * 3],
-        };
-        let screen_changed = CapturedScreen {
-            width: 320,
-            height: 180,
-            rgb: vec![180u8; 320 * 180 * 3],
-        };
-        let thumb_a = compute_luma_thumbnail(&screen_a);
-        let thumb_slight = compute_luma_thumbnail(&screen_slightly_changed);
-        let thumb_changed = compute_luma_thumbnail(&screen_changed);
-
-        // First frame always uploads.
-        assert!(should_upload_periodic_frame(None, &thumb_a, Duration::from_secs(0), Duration::from_secs(120), 2.0).0);
-        // Static / near-identical frame within keepalive is skipped.
-        let (upload_static, mad_static) = should_upload_periodic_frame(
-            Some(&thumb_a), &thumb_slight, Duration::from_secs(15), Duration::from_secs(120), 2.0,
-        );
-        assert!(!upload_static);
-        assert!(mad_static < 2.0);
-        // Same static frame after 120s keepalive forces upload.
-        assert!(should_upload_periodic_frame(
-            Some(&thumb_a), &thumb_slight, Duration::from_secs(120), Duration::from_secs(120), 2.0,
-        ).0);
-        // Noticeable visual change uploads immediately.
-        let (upload_changed, mad_changed) = should_upload_periodic_frame(
-            Some(&thumb_a), &thumb_changed, Duration::from_secs(15), Duration::from_secs(120), 2.0,
-        );
-        assert!(upload_changed);
-        assert!(mad_changed > 50.0);
-
-        // Keep compiler happy if mutable test var adjusted.
-        screen_slightly_changed.rgb[0] = 102;
-        assert_eq!(screen_slightly_changed.rgb[0], 102);
+        let solid = |gray| compute_luma_thumbnail(&CapturedScreen {
+            width: 320, height: 180, rgb: vec![gray; 320 * 180 * 3],
+        });
+        let first = solid(100);
+        let keepalive = Duration::from_secs(120);
+        for value in [0, 98, 99, 100, 101, 102, 180, 255] {
+            let next = solid(value);
+            let delta = value.abs_diff(100);
+            for millis in [0, 15000, 119999, 120000, 120001] {
+                let elapsed = Duration::from_millis(millis);
+                assert!(should_upload_periodic_frame(None, &next, elapsed, keepalive, 2.0).0);
+                let (upload, mad) = should_upload_periodic_frame(Some(&first), &next, elapsed, keepalive, 2.0);
+                assert_eq!(mad, f32::from(delta));
+                assert_eq!(upload, delta >= 2 || millis >= 120000);
+            }
+        }
     }
 
     #[test]

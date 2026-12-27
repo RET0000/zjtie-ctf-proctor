@@ -10,14 +10,11 @@ const FALLBACK_SERVER_URL: &str = "http://10.20.73.109:8787";
 const FALLBACK_WS_URL: &str = "ws://10.20.73.109:8787/ws";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct RawConfig {
-    #[serde(rename = "serverUrl")]
     server_url: Option<String>,
-    #[serde(rename = "websocketUrl")]
     websocket_url: Option<String>,
-    #[serde(rename = "enrollmentToken")]
     enrollment_token: Option<String>,
-    #[serde(rename = "expectedServerSha256")]
     expected_server_sha256: Option<String>,
 }
 
@@ -30,47 +27,31 @@ pub struct DeploymentConfig {
     pub source: String,
 }
 
-fn read_cli_flag_value(args: &[String], index: usize, flag: &str) -> Option<(String, usize)> {
-    let current = &args[index];
-    if current == flag && index + 1 < args.len() {
-        return Some((args[index + 1].clone(), 2));
-    }
-    let prefix = format!("{flag}=");
-    current
-        .strip_prefix(&prefix)
-        .map(|value| (value.to_string(), 1))
-}
-
 fn parse_cli_overrides(args: &[String]) -> RawConfig {
-    let mut parsed_overrides = RawConfig::default();
-    let mut arg_index = 0;
-    while arg_index < args.len() {
-        if let Some((value, step)) = read_cli_flag_value(args, arg_index, "--server") {
-            parsed_overrides.server_url = Some(value);
-            arg_index += step;
-        } else if let Some((value, step)) = read_cli_flag_value(args, arg_index, "--ws") {
-            parsed_overrides.websocket_url = Some(value);
-            arg_index += step;
-        } else if let Some((value, step)) = read_cli_flag_value(args, arg_index, "--token") {
-            parsed_overrides.enrollment_token = Some(value);
-            arg_index += step;
-        } else if let Some((value, step)) = read_cli_flag_value(args, arg_index, "--server-sha256") {
-            parsed_overrides.expected_server_sha256 = Some(value);
-            arg_index += step;
-        } else {
-            arg_index += 1;
+    let mut config = RawConfig::default();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let (flag, value) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_owned())),
+            None => (arg.as_str(), None),
+        };
+        let field = match flag {
+            "--server" => &mut config.server_url,
+            "--ws" => &mut config.websocket_url,
+            "--token" => &mut config.enrollment_token,
+            "--server-sha256" => &mut config.expected_server_sha256,
+            _ => continue,
+        };
+        if let Some(value) = value.or_else(|| args.next().cloned()) {
+            *field = Some(value);
         }
     }
-    parsed_overrides
+    config
 }
 
 pub fn get_external_config_path() -> PathBuf {
-    if let Ok(exe_path) = env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            return exe_dir.join("config.json");
-        }
-    }
-    PathBuf::from("config.json")
+    env::current_exe().ok().and_then(|path| path.parent().map(|dir| dir.join("config.json")))
+        .unwrap_or_else(|| PathBuf::from("config.json"))
 }
 
 pub fn derive_ws_url(server_url: &str) -> Result<String, String> {
@@ -80,11 +61,7 @@ pub fn derive_ws_url(server_url: &str) -> Result<String, String> {
         .host_str()
         .ok_or_else(|| "服务器主机名无效".to_string())?;
     let base_path = parsed_url.path().trim_end_matches('/');
-    let ws_path = if base_path.is_empty() {
-        "/ws".to_string()
-    } else {
-        format!("{base_path}/ws")
-    };
+    let ws_path = format!("{base_path}/ws");
     match parsed_url.port() {
         Some(port) => Ok(format!("{ws_proto}://{host}:{port}{ws_path}")),
         None => Ok(format!("{ws_proto}://{host}{ws_path}")),
@@ -114,25 +91,13 @@ fn apply_raw_config(target: &mut DeploymentConfig, raw: RawConfig, server_source
 }
 
 fn apply_env_overrides(target: &mut DeploymentConfig) {
-    let env_ws = env::var("EXAM_WS_URL").ok().filter(|val| !val.trim().is_empty());
-    if let Ok(value) = env::var("EXAM_SERVER_URL")
-        && !value.trim().is_empty()
-    {
-        target.server_url = value;
-        target.source = "env".to_string();
-        if env_ws.is_none() {
-            target.websocket_url.clear();
-        }
-    }
-    if let Some(value) = env_ws {
-        target.websocket_url = value;
-    }
-    if let Ok(value) = env::var("EXAM_ENROLLMENT_TOKEN") {
-        target.enrollment_token = value;
-    }
-    if let Ok(value) = env::var("EXAM_SERVER_SHA256") {
-        target.expected_server_sha256 = value;
-    }
+    let raw = RawConfig {
+        server_url: env::var("EXAM_SERVER_URL").ok(),
+        websocket_url: env::var("EXAM_WS_URL").ok(),
+        enrollment_token: env::var("EXAM_ENROLLMENT_TOKEN").ok(),
+        expected_server_sha256: env::var("EXAM_SERVER_SHA256").ok(),
+    };
+    apply_raw_config(target, raw, Some("env".into()));
 }
 
 fn apply_external_config_file(config: &mut DeploymentConfig) {
@@ -152,13 +117,9 @@ fn apply_external_config_file(config: &mut DeploymentConfig) {
 fn finalize_deployment_config(config: DeploymentConfig) -> DeploymentConfig {
     let normalized_server_url =
         normalize_server_url(&config.server_url).unwrap_or_else(|_| FALLBACK_SERVER_URL.to_string());
-    let normalized_ws_url = if config.websocket_url.trim().is_empty() {
-        derive_ws_url(&normalized_server_url).unwrap_or_else(|_| FALLBACK_WS_URL.to_string())
-    } else {
-        normalize_ws_url(&config.websocket_url)
-            .or_else(|_| derive_ws_url(&normalized_server_url))
-            .unwrap_or_else(|_| FALLBACK_WS_URL.to_string())
-    };
+    let normalized_ws_url = normalize_ws_url(&config.websocket_url)
+        .or_else(|_| derive_ws_url(&normalized_server_url))
+        .unwrap_or_else(|_| FALLBACK_WS_URL.to_string());
 
     DeploymentConfig {
         server_url: normalized_server_url,
@@ -193,67 +154,59 @@ pub fn load_deployment_config() -> DeploymentConfig {
 mod tests {
     use super::*;
 
-    #[test]
-    fn derive_ws_url_uses_same_port_and_ws_path() {
-        assert_eq!(
-            derive_ws_url("http://10.20.73.109:8787").unwrap(),
-            "ws://10.20.73.109:8787/ws"
-        );
-        assert_eq!(
-            derive_ws_url("http://10.20.73.109").unwrap(),
-            "ws://10.20.73.109/ws"
-        );
-        assert_eq!(
-            derive_ws_url("https://exam.zjtie.edu.cn:8443").unwrap(),
-            "wss://exam.zjtie.edu.cn:8443/ws"
-        );
-        assert_eq!(
-            derive_ws_url("http://[::1]:8787").unwrap(),
-            "ws://[::1]:8787/ws"
-        );
+    fn check_override(server: &str, explicit: Option<&str>, derived: &str, inline: bool) {
+        let mut config = DeploymentConfig {
+            server_url: FALLBACK_SERVER_URL.into(),
+            websocket_url: "ws://stale:7000".into(),
+            enrollment_token: String::new(),
+            expected_server_sha256: String::new(),
+            source: "default".into(),
+        };
+        let mut args = vec!["--ignored".into()];
+        let mut push = |flag: &str, value: &str| {
+            if inline {
+                args.push(format!("{flag}={value}"));
+            } else {
+                args.extend([flag.to_owned(), value.to_owned()]);
+            }
+        };
+        push("--server", server);
+        if let Some(url) = explicit {
+            push("--ws", url);
+        }
+        push("--token", "fixture=value");
+        push("--server-sha256", " TEST ");
+        let raw = parse_cli_overrides(&args);
+        assert_eq!(serde_json::to_value(&raw).unwrap(), serde_json::json!({
+            "serverUrl": server, "websocketUrl": explicit,
+            "enrollmentToken": "fixture=value", "expectedServerSha256": " TEST ",
+        }));
+        apply_raw_config(&mut config, raw, Some("cli".into()));
+        let result = finalize_deployment_config(config);
+        assert_eq!(result.server_url, server.trim_end_matches('/'));
+        assert_eq!(result.websocket_url, explicit.filter(|v| !v.is_empty()).unwrap_or(derived));
+        assert_eq!(result.source, "cli");
+        assert_eq!(result.enrollment_token, "fixture=value");
+        assert_eq!(result.expected_server_sha256, "test");
     }
 
     #[test]
-    fn server_override_without_ws_derives_same_port_ws() {
-        let mut config = DeploymentConfig {
-            server_url: FALLBACK_SERVER_URL.to_string(),
-            websocket_url: "ws://10.20.73.109:8788".to_string(),
-            enrollment_token: String::new(),
-            expected_server_sha256: String::new(),
-            source: "default".to_string(),
-        };
-        apply_raw_config(
-            &mut config,
-            RawConfig {
-                server_url: Some("http://192.168.10.20:9000".to_string()),
-                ..Default::default()
-            },
-            Some("cli".to_string()),
-        );
-        let finalized = finalize_deployment_config(config);
-        assert_eq!(finalized.server_url, "http://192.168.10.20:9000");
-        assert_eq!(finalized.websocket_url, "ws://192.168.10.20:9000/ws");
-    }
-
-    #[test]
-    fn explicit_legacy_ws_port_is_preserved() {
-        let mut config = DeploymentConfig {
-            server_url: FALLBACK_SERVER_URL.to_string(),
-            websocket_url: String::new(),
-            enrollment_token: String::new(),
-            expected_server_sha256: String::new(),
-            source: "default".to_string(),
-        };
-        apply_raw_config(
-            &mut config,
-            RawConfig {
-                server_url: Some("http://192.168.10.20:8787".to_string()),
-                websocket_url: Some("ws://192.168.10.20:8788".to_string()),
-                ..Default::default()
-            },
-            Some("cli".to_string()),
-        );
-        let finalized = finalize_deployment_config(config);
-        assert_eq!(finalized.websocket_url, "ws://192.168.10.20:8788");
+    fn same_port_or_explicit_ws_survives_all_override_forms() {
+        for (http, ws) in [("http", "ws"), ("https", "wss")] {
+            for host in ["10.20.73.109", "exam.example", "[::1]"] {
+                for port in ["", ":8787", ":9000", ":65535"] {
+                    for path in ["", "/proxy/exam"] {
+                        let base = format!("{host}{port}{path}");
+                        let server = format!("{http}://{base}///");
+                        let derived = format!("{ws}://{base}/ws");
+                        assert_eq!(derive_ws_url(&server).unwrap(), derived);
+                        for explicit in [None, Some(""), Some("ws://192.168.10.20:8788")] {
+                            check_override(&server, explicit, &derived, true);
+                            check_override(&server, explicit, &derived, false);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

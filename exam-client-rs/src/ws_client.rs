@@ -1,10 +1,12 @@
+use crate::ai_detect::DetectionRuleSet;
 use crate::capture::{
     capture_live_frame_jpeg, capture_periodic_screenshot_with_diff, capture_screenshot_jpeg,
     list_display_rects, LiveQualityPreset, PeriodicCaptureOutcome, THUMB_PIXELS,
 };
 use crate::core::now_ms;
 use crate::integrity::{compute_integrity_proof, compute_self_chunk_proof, recompute_current_sha256};
-use crate::monitor::{BurstTrigger, ProctorMonitor, RemoteSession};
+use crate::monitor::{BurstTrigger, ProctorMonitor, RemoteSession, ViolationWarning};
+use std::sync::{Arc, RwLock};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use futures_util::stream::SplitSink;
@@ -14,7 +16,7 @@ use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 type PublisherSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
@@ -36,17 +38,6 @@ pub fn encode_binary_live_frame(display_index: Option<usize>, captured_at: i64, 
     frame
 }
 
-#[cfg(test)]
-pub fn decode_binary_live_frame(frame: &[u8]) -> Option<(Option<usize>, i64, &[u8])> {
-    if frame.len() <= LIVE_FRAME_HEADER_LEN || &frame[0..4] != LIVE_FRAME_MAGIC {
-        return None;
-    }
-    let raw_display = i16::from_be_bytes([frame[4], frame[5]]);
-    let display_index = (raw_display >= 0).then_some(raw_display as usize);
-    let captured_at = i64::from_be_bytes(frame[8..16].try_into().ok()?);
-    Some((display_index, captured_at, &frame[LIVE_FRAME_HEADER_LEN..]))
-}
-
 struct ShotJob {
     session_id: String,
     seq: Option<i64>,
@@ -54,7 +45,7 @@ struct ShotJob {
     event_id: Option<String>,
     burst_index: Option<i64>,
     captured_at: i64,
-    jpeg: Vec<u8>,
+    jpeg: Bytes,
     error_retries: u8,
 }
 
@@ -79,11 +70,7 @@ impl ShotBuffer {
 
     fn reset_if_session_changed(&mut self, session_id: &str) {
         if self.session_id != session_id {
-            self.session_id = session_id.to_string();
-            self.queue.clear();
-            self.in_flight_shot = None;
-            self.last_periodic_thumb = None;
-            self.last_periodic_uploaded_at = Instant::now();
+            *self = Self::new(session_id.to_owned());
         }
     }
 
@@ -98,7 +85,8 @@ impl ShotBuffer {
         F: FnOnce(&str) -> Option<(i64, String)>,
     {
         if self.in_flight_shot.is_none() {
-            let mut next_job = self.queue.pop_front()?;
+            // Allocation can fail during a state transition. Commit the dequeue only on success.
+            let next_job = self.queue.front_mut()?;
             if next_job.seq.is_none() {
                 let (seq, fallback_url) = allocate_seq(&next_job.session_id)?;
                 next_job.seq = Some(seq);
@@ -106,7 +94,7 @@ impl ShotBuffer {
                     next_job.url = fallback_url;
                 }
             }
-            self.in_flight_shot = Some(next_job);
+            self.in_flight_shot = self.queue.pop_front();
         }
         self.in_flight_shot.as_ref()
     }
@@ -185,9 +173,72 @@ fn build_auth_message(monitor: &ProctorMonitor, remote: &RemoteSession) -> (Valu
         "clientVersion": integrity.version,
         "clientPlatform": integrity.platform(),
         "integrityProof": auth_proof,
-        "capabilities": ["binary_live_frame", "dedup_shot", "integrity_chunk_challenge"],
+        "capabilities": [
+            "binary_live_frame",
+            "dedup_shot",
+            "integrity_chunk_challenge",
+            "process_list",
+            "violation_warning",
+        ],
     });
     (auth_message, current_sha)
+}
+
+fn collect_process_list_snapshot(
+    rules_handle: &Arc<RwLock<DetectionRuleSet>>,
+    include_cmdline: bool,
+) -> (usize, Vec<Value>) {
+    let raw_processes = crate::platform::snapshot_running_processes();
+    let total_count = raw_processes.len();
+    let rules = rules_handle.read().expect("rules lock poisoned").clone();
+
+    let mut entries: Vec<(u8, String, u32, String, String, String)> =
+        Vec::with_capacity(raw_processes.len().min(500));
+    let mut cmdline_reads = 0usize;
+    for (pid, name) in raw_processes {
+        let cmdline = if include_cmdline && cmdline_reads < 300 {
+            cmdline_reads += 1;
+            crate::platform::process_cmdline_for_pid(pid)
+                .map(|raw| raw.trim().chars().take(280).collect::<String>())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let (priority, risk, risk_label) = if let Some(tool) = rules.match_stealth_process(&name) {
+            (0u8, "stealth".to_string(), tool)
+        } else if let Some(tool) = rules.match_process(&name) {
+            (1u8, "ai".to_string(), tool)
+        } else if !cmdline.is_empty()
+            && let Some((tool, _kw)) = rules.match_cmdline(&cmdline)
+        {
+            (1u8, "ai".to_string(), tool)
+        } else {
+            (2u8, "none".to_string(), String::new())
+        };
+        entries.push((priority, name, pid, cmdline, risk, risk_label));
+    }
+
+    entries.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let serialized: Vec<Value> = entries
+        .into_iter()
+        .take(500)
+        .map(|(_, name, pid, cmdline, risk, risk_label)| {
+            json!({
+                "pid": pid,
+                "name": name,
+                "cmdline": cmdline,
+                "risk": risk,
+                "riskLabel": risk_label,
+            })
+        })
+        .collect();
+    (total_count, serialized)
 }
 
 impl<'a> PublisherSessionState<'a> {
@@ -295,7 +346,7 @@ impl<'a> PublisherSessionState<'a> {
                         event_id: self.burst_event_id.clone(),
                         burst_index: Some(self.burst_index),
                         captured_at,
-                        jpeg,
+                        jpeg: jpeg.into(),
                         error_retries: 0,
                     },
                     32,
@@ -332,7 +383,7 @@ impl<'a> PublisherSessionState<'a> {
                         event_id: None,
                         burst_index: None,
                         captured_at,
-                        jpeg,
+                        jpeg: jpeg.into(),
                         error_retries: 0,
                     },
                     8,
@@ -365,7 +416,7 @@ impl<'a> PublisherSessionState<'a> {
         if !send_json_message(ws_sink, &start_msg).await {
             return false;
         }
-        if ws_sink.send(Message::Binary(jpeg_bytes.into())).await.is_err() {
+        if ws_sink.send(Message::Binary(jpeg_bytes)).await.is_err() {
             return false;
         }
         self.awaiting_ack_since = Some(Instant::now());
@@ -528,6 +579,12 @@ impl<'a> PublisherSessionState<'a> {
             "integrity_challenge" if self.ws_authed => {
                 self.handle_integrity_challenge(&parsed_msg, ws_sink).await;
             }
+            "list_processes" if self.ws_authed => {
+                self.handle_list_processes(&parsed_msg, ws_sink).await;
+            }
+            "violation_warning" if self.ws_authed => {
+                self.handle_violation_warning(&parsed_msg);
+            }
             "screenshot_ack" => self.handle_screenshot_ack(&parsed_msg),
             "screenshot_error" => self.handle_screenshot_error(&parsed_msg),
             "viewer_ready" => self.handle_viewer_ready(&parsed_msg, ws_sink).await,
@@ -592,6 +649,76 @@ impl<'a> PublisherSessionState<'a> {
         self.last_live_sent_at = Instant::now() - Duration::from_secs(5);
         self.send_display_list(ws_sink, None).await;
     }
+
+    async fn handle_list_processes(&self, parsed_msg: &Value, ws_sink: &mut PublisherSink) {
+        let request_id = parsed_msg
+            .get("requestId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let include_cmdline = parsed_msg
+            .get("includeCmdline")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let rules_handle = self.monitor.rules();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            collect_process_list_snapshot(&rules_handle, include_cmdline)
+        })
+        .await;
+        if let Ok((total_count, processes)) = snapshot {
+            let payload = json!({
+                "type": "process_list",
+                "requestId": request_id,
+                "capturedAt": now_ms(),
+                "totalCount": total_count,
+                "processes": processes,
+            });
+            let _ = send_json_message(ws_sink, &payload).await;
+        }
+    }
+
+    fn handle_violation_warning(&self, parsed_msg: &Value) {
+        let warning_id = parsed_msg
+            .get("warningId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("warn-{}", now_ms()));
+        let reason = parsed_msg
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("监考老师发出违规警告，请立即停止违规操作并规范作答！")
+            .to_string();
+        let severity = parsed_msg
+            .get("severity")
+            .and_then(|v| v.as_str())
+            .unwrap_or("warning")
+            .to_string();
+        let proctor_name = parsed_msg
+            .get("proctorName")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("监考老师")
+            .to_string();
+        let issued_at = parsed_msg
+            .get("issuedAt")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_else(now_ms);
+        let severe = severity == "severe";
+        self.monitor.push_violation_warning(ViolationWarning {
+            warning_id,
+            reason,
+            severity,
+            proctor_name,
+            issued_at,
+            acknowledged: false,
+        });
+        crate::platform::play_warning_beep(severe);
+    }
 }
 
 async fn handle_incoming_ws_message(
@@ -611,12 +738,36 @@ async fn handle_incoming_ws_message(
     }
 }
 
+async fn flush_pending_warning_acks(
+    pending_acks: &mut VecDeque<String>,
+    ws_authed: bool,
+    ws_sink: &mut PublisherSink,
+) -> bool {
+    if !ws_authed {
+        return true;
+    }
+    while let Some(warning_id) = pending_acks.pop_front() {
+        let ack_msg = json!({
+            "type": "warning_ack",
+            "warningId": warning_id,
+            "acknowledgedAt": now_ms(),
+        });
+        if !send_json_message(ws_sink, &ack_msg).await {
+            pending_acks.push_front(warning_id);
+            return false;
+        }
+    }
+    true
+}
+
 async fn run_connected_session(
     ws_stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
     monitor: &ProctorMonitor,
     remote: RemoteSession,
     shot_buffer: &mut ShotBuffer,
+    pending_warning_acks: &mut VecDeque<String>,
     burst_rx: &mut mpsc::UnboundedReceiver<BurstTrigger>,
+    warning_ack_rx: &mut mpsc::UnboundedReceiver<String>,
     stop_rx: &mut watch::Receiver<bool>,
     backoff_ms: &mut u64,
 ) {
@@ -639,11 +790,27 @@ async fn run_connected_session(
             maybe_burst = burst_rx.recv() => {
                 if let Some(trigger) = maybe_burst { session.enqueue_burst_trigger(trigger); }
             }
+            maybe_ack = warning_ack_rx.recv() => {
+                if let Some(warning_id) = maybe_ack {
+                    pending_warning_acks.push_back(warning_id);
+                    if !flush_pending_warning_acks(pending_warning_acks, session.ws_authed, &mut ws_sink).await {
+                        break;
+                    }
+                }
+            }
             _ = heartbeat_tick.tick() => { if !session.send_heartbeat(&mut ws_sink).await { break; } }
-            _ = loop_tick.tick() => { if !session.handle_loop_tick(&mut ws_sink).await { break; } }
+            _ = loop_tick.tick() => {
+                if !flush_pending_warning_acks(pending_warning_acks, session.ws_authed, &mut ws_sink).await {
+                    break;
+                }
+                if !session.handle_loop_tick(&mut ws_sink).await { break; }
+            }
             maybe_msg = ws_source.next() => {
                 let Some(Ok(message)) = maybe_msg else { break };
                 if !handle_incoming_ws_message(message, &mut session, &mut ws_sink, backoff_ms).await {
+                    break;
+                }
+                if !flush_pending_warning_acks(pending_warning_acks, session.ws_authed, &mut ws_sink).await {
                     break;
                 }
             }
@@ -663,15 +830,20 @@ async fn wait_reconnect_backoff(backoff_ms: &mut u64, stop_rx: &mut watch::Recei
 pub async fn run_publisher_loop(
     monitor: ProctorMonitor,
     mut burst_rx: mpsc::UnboundedReceiver<BurstTrigger>,
+    mut warning_ack_rx: mpsc::UnboundedReceiver<String>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let mut backoff_ms: u64 = 2000;
     let mut shot_buffer = ShotBuffer::new(String::new());
+    let mut pending_warning_acks: VecDeque<String> = VecDeque::new();
     loop {
         if *stop_rx.borrow() || !monitor.is_running() {
             break;
         }
         let Some(remote) = monitor.get_remote() else { break };
+        if shot_buffer.session_id != remote.id {
+            pending_warning_acks.clear();
+        }
         shot_buffer.reset_if_session_changed(&remote.id);
         let ws_url = monitor.get_deployment().websocket_url;
         let connect_result = tokio::select! {
@@ -681,8 +853,8 @@ pub async fn run_publisher_loop(
         match connect_result {
             Ok((ws_stream, _)) => {
                 run_connected_session(
-                    ws_stream, &monitor, remote, &mut shot_buffer,
-                    &mut burst_rx, &mut stop_rx, &mut backoff_ms,
+                    ws_stream, &monitor, remote, &mut shot_buffer, &mut pending_warning_acks,
+                    &mut burst_rx, &mut warning_ack_rx, &mut stop_rx, &mut backoff_ms,
                 )
                 .await;
                 monitor.update_telemetry(|telemetry| {
@@ -716,7 +888,7 @@ mod tests {
             event_id: None,
             burst_index: None,
             captured_at: 1000,
-            jpeg: bytes,
+            jpeg: bytes.into(),
             error_retries: 0,
         }
     }
@@ -773,21 +945,52 @@ mod tests {
     }
 
     #[test]
-    fn binary_live_frame_encode_decode_roundtrip() {
-        let jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0xff, 0xd9];
-        let encoded_all = encode_binary_live_frame(None, 1_700_000_000_123, &jpeg);
-        assert_eq!(&encoded_all[0..4], b"LVF1");
-        let (disp_all, ts_all, body_all) = decode_binary_live_frame(&encoded_all).unwrap();
-        assert_eq!(disp_all, None);
-        assert_eq!(ts_all, 1_700_000_000_123);
-        assert_eq!(body_all, jpeg.as_slice());
+    fn live_frame_wire_layout_for_all_display_indices() {
+        let jpeg = [0xff, 0xd8, 0xff, 0xd9];
+        for index in (0..=i16::MAX as usize + 1).map(Some).chain([None, Some(usize::MAX)]) {
+            let display = index.filter(|&i| i <= 32767).map_or(-1, |i| i as i16);
+            let at = i64::MIN + 1 + i64::from(display);
+            let wire = encode_binary_live_frame(index, at, &jpeg);
+            assert_eq!(&wire[..4], b"LVF1");
+            assert_eq!(&wire[4..6], &display.to_be_bytes());
+            assert_eq!(&wire[6..8], &[0, 0]);
+            assert_eq!(&wire[8..16], &at.to_be_bytes());
+            assert_eq!(&wire[16..], &jpeg);
+        }
+    }
 
-        let encoded_disp1 = encode_binary_live_frame(Some(1), 1_700_000_000_456, &jpeg);
-        let (disp1, ts1, body1) = decode_binary_live_frame(&encoded_disp1).unwrap();
-        assert_eq!(disp1, Some(1));
-        assert_eq!(ts1, 1_700_000_000_456);
-        assert_eq!(body1, jpeg.as_slice());
-
-        assert!(decode_binary_live_frame(&jpeg).is_none());
+    #[test]
+    fn allocation_failures_reconnects_and_wrong_acks_preserve_fifo() {
+        for failures in 0..=5 {
+            for retries in 0..=5 {
+                let mut buffer = ShotBuffer::new("s".into());
+                for id in 0..12 {
+                    buffer.push_job(make_job("s", vec![id; 1024]), 8);
+                }
+                for id in 0..8 {
+                    let seq = 90 + i64::from(id);
+                    for _ in 0..failures {
+                        assert!(buffer.prepare_in_flight(|_| None).is_none());
+                    }
+                    let first = buffer.prepare_in_flight(|_| Some((seq, String::new()))).unwrap();
+                    assert_eq!(first.jpeg.as_ref(), &[id; 1024]);
+                    let payload = first.jpeg.clone();
+                    for _ in 0..retries {
+                        buffer.reset_if_session_changed("s");
+                        assert!(!buffer.ack_in_flight(seq - 1));
+                        assert!(!buffer.handle_in_flight_error(seq + 1));
+                        let retry = buffer.prepare_in_flight(|_| panic!("allocated twice")).unwrap();
+                        assert_eq!(retry.seq, Some(seq));
+                        assert_eq!(retry.jpeg.as_ptr(), payload.as_ptr());
+                    }
+                    assert!(buffer.ack_in_flight(seq));
+                    assert!(!buffer.ack_in_flight(seq));
+                }
+                assert!(buffer.prepare_in_flight(|_| unreachable!()).is_none());
+                buffer.push_job(make_job("s", vec![9]), 1);
+                buffer.reset_if_session_changed("different");
+                assert!(buffer.prepare_in_flight(|_| unreachable!()).is_none());
+            }
+        }
     }
 }

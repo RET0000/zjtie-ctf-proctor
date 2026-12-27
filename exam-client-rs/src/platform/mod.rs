@@ -188,3 +188,14 @@ pub fn open_url_in_browser(url: &str) -> Result<(), String> {
         Err("当前系统暂不支持自动打开浏览器".to_string())
     }
 }
+
+pub fn play_warning_beep(severe: bool) {
+    #[cfg(windows)]
+    {
+        windows::play_warning_beep(severe);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = severe;
+    }
+}
