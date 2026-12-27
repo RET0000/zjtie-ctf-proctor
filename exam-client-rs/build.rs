@@ -10,7 +10,7 @@ fn main() {
                 res.set("ProductName", "浙江经济职业技术学院-经院杯监考客户端");
                 res.set("FileDescription", "浙江经济职业技术学院 · 经院杯实时监考客户端 (Rust)");
                 res.set("CompanyName", "浙江经济职业技术学院");
-                let _ = res.compile();
+                res.compile().expect("failed to compile Windows application resources");
             }
         }
     }

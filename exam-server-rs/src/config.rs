@@ -86,9 +86,10 @@ fn resolve_default_plugin_template_dir() -> PathBuf {
     let candidate_dirs = [
         current_dir.join("plugin-template"),
         current_dir.join("..").join("exam-server").join("plugin-template"),
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("exam-server")
+        env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| current_dir.clone())
             .join("plugin-template"),
     ];
     for candidate_dir in &candidate_dirs {

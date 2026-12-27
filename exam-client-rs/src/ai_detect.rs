@@ -1114,10 +1114,10 @@ unsafe fn collect_dns_record_ips(
             ))),
             _ => None,
         };
-        if let Some(canonical) = parsed_ip.map(|ip| ip.to_canonical()) {
-            if is_public_ip(&canonical) && !ips.contains(&canonical) {
-                ips.push(canonical);
-            }
+        if let Some(canonical) = parsed_ip.map(|ip| ip.to_canonical())
+            && is_public_ip(&canonical) && !ips.contains(&canonical)
+        {
+            ips.push(canonical);
         }
         current_record = record.pNext;
     }
@@ -1618,7 +1618,7 @@ impl AiTrafficDetector {
         )
         .await;
         let mut reported_any = false;
-        for ((port, pid, process_name), result) in ports_to_probe.into_iter().zip(probe_results.into_iter()) {
+        for ((port, pid, process_name), result) in ports_to_probe.into_iter().zip(probe_results) {
             if let Some(ref local_service) = result {
                 let key = format!("{port}:{}", local_service.endpoint);
                 if should_report(&mut self.last_report, "local_ai", &key, now) {
@@ -2024,6 +2024,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[ignore = "reads live Windows DNS, process and window state"]
     fn test_windows_dns_cache_probe_and_self_cmdline() {
         assert!(probe_dns_cache("no-such-host-for-proctor-test.invalid").is_none());
         let _hosts = enumerate_dns_cache_hosts();

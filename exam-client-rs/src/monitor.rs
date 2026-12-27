@@ -631,15 +631,15 @@ impl ProctorMonitor {
         let event_id = event.id.clone();
         enqueue_pending_event(&mut state, event);
 
-        if burst && now - state.last_ai_burst_at > 20_000 {
-            if let (Some(remote), Some(burst_sender)) = (&state.remote, &state.burst_tx) {
-                let _ = burst_sender.send(BurstTrigger {
-                    event_id,
-                    session_id: remote.id.clone(),
-                    url: state.url.clone(),
-                });
-                state.last_ai_burst_at = now;
-            }
+        if burst && now - state.last_ai_burst_at > 20_000
+            && let (Some(remote), Some(burst_sender)) = (&state.remote, &state.burst_tx)
+        {
+            let _ = burst_sender.send(BurstTrigger {
+                event_id,
+                session_id: remote.id.clone(),
+                url: state.url.clone(),
+            });
+            state.last_ai_burst_at = now;
         }
         true
     }

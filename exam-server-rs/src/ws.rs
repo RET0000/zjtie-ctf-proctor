@@ -1,3 +1,9 @@
+mod outbox;
+#[cfg(feature = "live-trace")]
+mod trace;
+
+use outbox::{FrameRx, FrameTx, frame_channel};
+use axum::body::Bytes;
 use crate::auth::{timing_safe_equal_str, verify_bearer_token};
 use crate::config::now_ms;
 use crate::db::DbPool;
@@ -12,10 +18,10 @@ use axum::extract::ws::{
 };
 use axum::extract::State;
 use axum::response::Response;
-use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
-use rand::RngCore;
+use crate::http_api::random_b64url;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -24,12 +30,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{oneshot, watch, Semaphore};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use tokio_tungstenite::WebSocketStream;
 
+// Let sockets handling only control messages start small. Large frames grow as needed.
+const INITIAL_BUFFER_BYTES: usize = 16 * 1024;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(90);
 const AUTH_TIMEOUT_SECS: u64 = 10;
 const PING_INTERVAL_SECS: u64 = 30;
 const VIEWER_TICKET_TTL_MS: i64 = 60_000;
@@ -43,18 +52,25 @@ pub const LIVE_FRAME_HEADER_LEN: usize = 16;
 const CAP_BINARY_LIVE_FRAME: &str = "binary_live_frame";
 const CAP_DEDUP_SHOT: &str = "dedup_shot";
 const CAP_INTEGRITY_CHALLENGE: &str = "integrity_chunk_challenge";
+const CAP_PROCESS_LIST: &str = "process_list";
+const CAP_VIOLATION_WARNING: &str = "violation_warning";
+const MAX_PENDING_WARNINGS_PER_SESSION: usize = 20;
 
 enum InboundFrame {
     Text(String),
-    Binary(Vec<u8>),
+    Binary(Bytes),
     Ping(Vec<u8>),
     Ignore,
     Close,
 }
 
+fn is_live_payload(data: &[u8]) -> bool {
+    data.len() > LIVE_FRAME_HEADER_LEN && data.starts_with(LIVE_FRAME_MAGIC)
+}
+
 enum OutboundFrame {
     Text(String),
-    Binary(Vec<u8>),
+    Binary(Bytes),
     Ping(Vec<u8>),
     Pong(Vec<u8>),
     Close(Option<(u16, &'static str)>),
@@ -65,6 +81,17 @@ pub struct PublisherStatus {
     pub online: bool,
     pub last_heartbeat: Option<i64>,
     pub dedup_shot: bool,
+    pub supports_process_list: bool,
+    pub supports_violation_warning: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WatcherInfo {
+    #[serde(rename = "proctorId")]
+    pub proctor_id: String,
+    #[serde(rename = "displayName")]
+    pub display_name: String,
+    pub count: usize,
 }
 
 struct PendingShot {
@@ -78,8 +105,9 @@ struct PendingShot {
 
 struct PublisherEntry {
     conn_id: u64,
-    tx: mpsc::UnboundedSender<OutboundFrame>,
+    tx: FrameTx,
     last_heartbeat: i64,
+    viewer_ids: HashSet<String>,
     pending_shot: Option<PendingShot>,
     last_display_list: Option<Value>,
     expected_sha256: Option<String>,
@@ -92,13 +120,17 @@ struct PublisherEntry {
 
 struct ViewerEntry {
     conn_id: u64,
-    tx: mpsc::UnboundedSender<OutboundFrame>,
+    tx: FrameTx,
     session_id: String,
+    proctor_id: String,
+    proctor_name: String,
     capabilities: HashSet<String>,
 }
 
 struct TicketInfo {
     session_id: String,
+    proctor_id: String,
+    proctor_name: String,
     expires_at: i64,
 }
 
@@ -125,6 +157,9 @@ struct HubState {
     publishers: HashMap<String, PublisherEntry>,
     viewers: HashMap<String, ViewerEntry>,
     viewer_tickets: HashMap<String, TicketInfo>,
+    pending_process_requests: HashMap<String, (String, oneshot::Sender<Value>)>,
+    cached_process_lists: HashMap<String, Value>,
+    pending_warnings: HashMap<String, Vec<Value>>,
 }
 
 #[derive(Clone)]
@@ -135,20 +170,21 @@ pub struct WsHub {
     reference_store: Arc<ClientReferenceStore>,
     admin_events_tx: tokio::sync::broadcast::Sender<String>,
     state: Arc<Mutex<HubState>>,
+    shot_writers: Arc<Semaphore>,
     next_conn_id: Arc<AtomicU64>,
     shutdown_tx: watch::Sender<bool>,
 }
 
-fn send_json(outbound_tx: &mpsc::UnboundedSender<OutboundFrame>, payload: &Value) {
-    let _ = outbound_tx.send(OutboundFrame::Text(payload.to_string()));
+fn send_json(outbound_tx: &FrameTx, payload: &Value) {
+    outbound_tx.send(OutboundFrame::Text(payload.to_string()));
 }
 
-fn close_with(outbound_tx: &mpsc::UnboundedSender<OutboundFrame>, code: u16, reason: &'static str) {
-    let _ = outbound_tx.send(OutboundFrame::Close(Some((code, reason))));
+fn close_with(outbound_tx: &FrameTx, code: u16, reason: &'static str) {
+    outbound_tx.send(OutboundFrame::Close(Some((code, reason))));
 }
 
 fn reject_connection(
-    outbound_tx: &mpsc::UnboundedSender<OutboundFrame>,
+    outbound_tx: &FrameTx,
     error_message: &str,
     close_code: u16,
     close_reason: &'static str,
@@ -158,7 +194,7 @@ fn reject_connection(
 }
 
 fn send_screenshot_error(
-    outbound_tx: &mpsc::UnboundedSender<OutboundFrame>,
+    outbound_tx: &FrameTx,
     seq: Value,
     message: impl Into<String>,
 ) {
@@ -217,7 +253,7 @@ fn parse_capabilities(parsed: &Value) -> HashSet<String> {
 }
 
 pub fn parse_binary_live_frame(payload: &[u8]) -> Option<(Option<i16>, i64, &[u8])> {
-    if payload.len() <= LIVE_FRAME_HEADER_LEN || &payload[0..4] != LIVE_FRAME_MAGIC {
+    if !is_live_payload(payload) {
         return None;
     }
     let jpeg = &payload[LIVE_FRAME_HEADER_LEN..];
@@ -230,7 +266,7 @@ pub fn parse_binary_live_frame(payload: &[u8]) -> Option<(Option<i16>, i64, &[u8
     Some((display_index, captured_at, jpeg))
 }
 
-fn send_chunk_challenge(outbound_tx: &mpsc::UnboundedSender<OutboundFrame>, challenge: &ChunkChallenge) {
+fn send_chunk_challenge(outbound_tx: &FrameTx, challenge: &ChunkChallenge) {
     send_json(
         outbound_tx,
         &json!({
@@ -243,16 +279,10 @@ fn send_chunk_challenge(outbound_tx: &mpsc::UnboundedSender<OutboundFrame>, chal
     );
 }
 
-fn random_b64url(num_bytes: usize) -> String {
-    let mut random_bytes = vec![0u8; num_bytes];
-    rand::rng().fill_bytes(&mut random_bytes);
-    URL_SAFE_NO_PAD.encode(&random_bytes)
-}
-
 fn tungstenite_to_inbound(message: TungsteniteMessage) -> InboundFrame {
     match message {
         TungsteniteMessage::Text(text) => InboundFrame::Text(text.to_string()),
-        TungsteniteMessage::Binary(bytes) => InboundFrame::Binary(bytes.to_vec()),
+        TungsteniteMessage::Binary(bytes) => InboundFrame::Binary(bytes),
         TungsteniteMessage::Ping(payload) => InboundFrame::Ping(payload.to_vec()),
         TungsteniteMessage::Pong(_) | TungsteniteMessage::Frame(_) => InboundFrame::Ignore,
         TungsteniteMessage::Close(_) => InboundFrame::Close,
@@ -262,7 +292,7 @@ fn tungstenite_to_inbound(message: TungsteniteMessage) -> InboundFrame {
 fn outbound_to_tungstenite(frame: OutboundFrame) -> TungsteniteMessage {
     match frame {
         OutboundFrame::Text(text) => TungsteniteMessage::Text(text.into()),
-        OutboundFrame::Binary(bytes) => TungsteniteMessage::Binary(bytes.into()),
+        OutboundFrame::Binary(bytes) => TungsteniteMessage::Binary(bytes),
         OutboundFrame::Ping(payload) => TungsteniteMessage::Ping(payload.into()),
         OutboundFrame::Pong(payload) => TungsteniteMessage::Pong(payload.into()),
         OutboundFrame::Close(Some((code, reason))) => TungsteniteMessage::Close(Some(CloseFrame {
@@ -276,7 +306,7 @@ fn outbound_to_tungstenite(frame: OutboundFrame) -> TungsteniteMessage {
 fn axum_to_inbound(message: AxumMessage) -> InboundFrame {
     match message {
         AxumMessage::Text(text) => InboundFrame::Text(text.to_string()),
-        AxumMessage::Binary(bytes) => InboundFrame::Binary(bytes.to_vec()),
+        AxumMessage::Binary(bytes) => InboundFrame::Binary(bytes),
         AxumMessage::Ping(payload) => InboundFrame::Ping(payload.to_vec()),
         AxumMessage::Pong(_) => InboundFrame::Ignore,
         AxumMessage::Close(_) => InboundFrame::Close,
@@ -286,7 +316,7 @@ fn axum_to_inbound(message: AxumMessage) -> InboundFrame {
 fn outbound_to_axum(frame: OutboundFrame) -> AxumMessage {
     match frame {
         OutboundFrame::Text(text) => AxumMessage::Text(text.into()),
-        OutboundFrame::Binary(bytes) => AxumMessage::Binary(bytes.into()),
+        OutboundFrame::Binary(bytes) => AxumMessage::Binary(bytes),
         OutboundFrame::Ping(payload) => AxumMessage::Ping(payload.into()),
         OutboundFrame::Pong(payload) => AxumMessage::Pong(payload.into()),
         OutboundFrame::Close(Some((code, reason))) => AxumMessage::Close(Some(AxumCloseFrame {
@@ -299,7 +329,7 @@ fn outbound_to_axum(frame: OutboundFrame) -> AxumMessage {
 
 fn spawn_frame_writer<S, M, E, F>(
     mut ws_sink: S,
-    mut outbound_rx: mpsc::UnboundedReceiver<OutboundFrame>,
+    mut outbound_rx: FrameRx,
     map_frame: F,
 ) -> tokio::task::JoinHandle<()>
 where
@@ -310,7 +340,18 @@ where
     tokio::spawn(async move {
         while let Some(frame) = outbound_rx.recv().await {
             let is_close = matches!(frame, OutboundFrame::Close(_));
-            if ws_sink.send(map_frame(frame)).await.is_err() || is_close {
+            #[cfg(feature = "live-trace")]
+            let stamp = trace::stamp(&frame);
+            #[cfg(feature = "live-trace")]
+            outbound_rx.trace_write("write", stamp);
+            let sent = tokio::time::timeout(WRITE_TIMEOUT, ws_sink.send(map_frame(frame))).await;
+            #[cfg(feature = "live-trace")]
+            outbound_rx.trace_write(match &sent {
+                Ok(Ok(())) => "sent",
+                Ok(Err(_)) => "write_error",
+                Err(_) => "write_timeout",
+            }, stamp);
+            if !matches!(sent, Ok(Ok(()))) || is_close {
                 break;
             }
         }
@@ -318,7 +359,9 @@ where
 }
 
 pub async fn axum_ws_handler(ws: WebSocketUpgrade, State(ws_hub): State<WsHub>) -> Response {
-    ws.max_message_size(MAX_WS_FRAME_BYTES)
+    ws.read_buffer_size(INITIAL_BUFFER_BYTES)
+        .write_buffer_size(INITIAL_BUFFER_BYTES)
+        .max_message_size(MAX_WS_FRAME_BYTES)
         .max_frame_size(MAX_WS_FRAME_BYTES)
         .on_upgrade(move |socket| ws_hub.handle_axum_socket(socket))
 }
@@ -329,11 +372,18 @@ fn forward_to_session_viewers(
     message: &Value,
     require_target_viewer: bool,
 ) {
+    let forward = |viewer: &ViewerEntry| {
+        if message["type"] == "live_frame" {
+            viewer.tx.send_live(OutboundFrame::Text(message.to_string()));
+        } else {
+            send_json(&viewer.tx, message);
+        }
+    };
     if let Some(viewer_id) = message.get("viewerId").and_then(|val| val.as_str()) {
-        if let Some(target_viewer) = viewers.get(viewer_id) {
-            if target_viewer.session_id == session_id {
-                send_json(&target_viewer.tx, message);
-            }
+        if let Some(target_viewer) = viewers.get(viewer_id)
+            && target_viewer.session_id == session_id
+        {
+            forward(target_viewer);
         }
         return;
     }
@@ -342,7 +392,7 @@ fn forward_to_session_viewers(
     }
     for viewer_entry in viewers.values() {
         if viewer_entry.session_id == session_id {
-            send_json(&viewer_entry.tx, message);
+            forward(viewer_entry);
         }
     }
 }
@@ -372,6 +422,8 @@ impl WsHub {
         host: &str,
         port: u16,
     ) -> Result<(Self, u16), String> {
+        #[cfg(feature = "live-trace")]
+        trace::start(host)?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let hub = Self {
             db,
@@ -380,6 +432,7 @@ impl WsHub {
             reference_store,
             admin_events_tx,
             state: Arc::new(Mutex::new(HubState::default())),
+            shot_writers: Arc::new(Semaphore::new(12)),
             next_conn_id: Arc::new(AtomicU64::new(1)),
             shutdown_tx,
         };
@@ -434,10 +487,10 @@ impl WsHub {
                         let mut hub_state = hub_ping.state.lock().expect("ws hub mutex poisoned");
                         hub_state.viewer_tickets.retain(|_, info| info.expires_at >= now);
                         for publisher in hub_state.publishers.values() {
-                            let _ = publisher.tx.send(OutboundFrame::Ping(Vec::new()));
+                            publisher.tx.send(OutboundFrame::Ping(Vec::new()));
                         }
                         for viewer in hub_state.viewers.values() {
-                            let _ = viewer.tx.send(OutboundFrame::Ping(Vec::new()));
+                            viewer.tx.send(OutboundFrame::Ping(Vec::new()));
                         }
                     }
                 }
@@ -452,18 +505,144 @@ impl WsHub {
                 online: true,
                 last_heartbeat: Some(entry.last_heartbeat),
                 dedup_shot: entry.capabilities.contains(CAP_DEDUP_SHOT),
+                supports_process_list: entry.capabilities.contains(CAP_PROCESS_LIST),
+                supports_violation_warning: entry.capabilities.contains(CAP_VIOLATION_WARNING),
             },
             None => PublisherStatus {
                 online: false,
                 last_heartbeat: None,
                 dedup_shot: false,
+                supports_process_list: false,
+                supports_violation_warning: false,
             },
         }
+    }
+
+    pub fn get_session_watchers(&self, session_id: &str) -> Vec<WatcherInfo> {
+        self.group_watchers(Some(session_id)).remove(session_id).unwrap_or_default()
+    }
+
+    pub fn get_all_watchers(&self) -> HashMap<String, Vec<WatcherInfo>> {
+        self.group_watchers(None)
+    }
+
+    fn group_watchers(&self, session: Option<&str>) -> HashMap<String, Vec<WatcherInfo>> {
+        let hub_state = self.state.lock().expect("ws hub mutex poisoned");
+        let mut grouped: HashMap<String, HashMap<String, WatcherInfo>> = HashMap::new();
+        for viewer in hub_state.viewers.values() {
+            if session.is_some_and(|id| id != viewer.session_id) {
+                continue;
+            }
+            let session_map = grouped.entry(viewer.session_id.clone()).or_default();
+            let entry = session_map
+                .entry(viewer.proctor_id.clone())
+                .or_insert_with(|| WatcherInfo {
+                    proctor_id: viewer.proctor_id.clone(),
+                    display_name: viewer.proctor_name.clone(),
+                    count: 0,
+                });
+            entry.count += 1;
+        }
+        drop(hub_state);
+        grouped
+            .into_iter()
+            .map(|(session_id, proctors)| {
+                let mut list: Vec<WatcherInfo> = proctors.into_values().collect();
+                list.sort_by(|a, b| a.display_name.cmp(&b.display_name).then(a.proctor_id.cmp(&b.proctor_id)));
+                (session_id, list)
+            })
+            .collect()
+    }
+
+    pub fn get_proctor_watching_sessions(&self) -> HashMap<String, Vec<String>> {
+        let hub_state = self.state.lock().expect("ws hub mutex poisoned");
+        let mut map: HashMap<String, HashSet<String>> = HashMap::new();
+        for viewer in hub_state.viewers.values() {
+            map.entry(viewer.proctor_id.clone())
+                .or_default()
+                .insert(viewer.session_id.clone());
+        }
+        map.into_iter()
+            .map(|(proctor_id, sessions)| {
+                let mut list: Vec<String> = sessions.into_iter().collect();
+                list.sort();
+                (proctor_id, list)
+            })
+            .collect()
     }
 
     pub fn online_session_ids(&self) -> HashSet<String> {
         let hub_state = self.state.lock().expect("ws hub mutex poisoned");
         hub_state.publishers.keys().cloned().collect()
+    }
+
+    pub fn get_cached_process_list(&self, session_id: &str) -> Option<Value> {
+        let hub_state = self.state.lock().expect("ws hub mutex poisoned");
+        hub_state.cached_process_lists.get(session_id).cloned()
+    }
+
+    pub async fn request_process_list(
+        &self,
+        session_id: &str,
+        include_cmdline: bool,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        let request_id = format!("proc-{}", random_b64url(12));
+        let (resp_tx, resp_rx) = oneshot::channel::<Value>();
+        {
+            let mut hub_state = self.state.lock().expect("ws hub mutex poisoned");
+            let Some(publisher) = hub_state.publishers.get(session_id) else {
+                return Err("考生端当前离线，无法实时获取进程列表".to_string());
+            };
+            let publisher_tx = publisher.tx.clone();
+            hub_state
+                .pending_process_requests
+                .insert(request_id.clone(), (session_id.to_string(), resp_tx));
+            send_json(
+                &publisher_tx,
+                &json!({
+                    "type": "list_processes",
+                    "requestId": request_id,
+                    "includeCmdline": include_cmdline,
+                }),
+            );
+        }
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), resp_rx).await {
+            Ok(Ok(snapshot)) => Ok(snapshot),
+            Ok(Err(_)) => {
+                self.state
+                    .lock()
+                    .expect("ws hub mutex poisoned")
+                    .pending_process_requests
+                    .remove(&request_id);
+                Err("考生端连接中断，获取进程列表失败".to_string())
+            }
+            Err(_) => {
+                self.state
+                    .lock()
+                    .expect("ws hub mutex poisoned")
+                    .pending_process_requests
+                    .remove(&request_id);
+                Err("获取考生端进程列表超时（旧版客户端可能暂不支持此功能）".to_string())
+            }
+        }
+    }
+
+    pub fn send_violation_warning(&self, session_id: &str, warning_payload: Value) -> bool {
+        let mut hub_state = self.state.lock().expect("ws hub mutex poisoned");
+        if let Some(publisher) = hub_state.publishers.get(session_id) {
+            send_json(&publisher.tx, &warning_payload);
+            return true;
+        }
+        let queue = hub_state
+            .pending_warnings
+            .entry(session_id.to_string())
+            .or_default();
+        if queue.len() >= MAX_PENDING_WARNINGS_PER_SESSION {
+            queue.remove(0);
+        }
+        queue.push(warning_payload);
+        false
     }
 
     pub fn disconnect_session(&self, session_id: &str) {
@@ -483,6 +662,9 @@ impl WsHub {
             }
         }
         hub_state.viewer_tickets.retain(|_, ticket| ticket.session_id != session_id);
+        hub_state.pending_process_requests.retain(|_, (sid, _)| sid != session_id);
+        hub_state.cached_process_lists.remove(session_id);
+        hub_state.pending_warnings.remove(session_id);
     }
 
     pub fn disconnect_all_sessions(&self) {
@@ -494,15 +676,29 @@ impl WsHub {
             close_with(&viewer.tx, 4004, "data cleared");
         }
         hub_state.viewer_tickets.clear();
+        hub_state.pending_process_requests.clear();
+        hub_state.cached_process_lists.clear();
+        hub_state.pending_warnings.clear();
     }
 
     pub fn issue_viewer_ticket(&self, session_id: &str) -> String {
+        self.issue_viewer_ticket_for_proctor(session_id, "admin", "主管理员")
+    }
+
+    pub fn issue_viewer_ticket_for_proctor(
+        &self,
+        session_id: &str,
+        proctor_id: &str,
+        proctor_name: &str,
+    ) -> String {
         let ticket = random_b64url(24);
         let mut hub_state = self.state.lock().expect("ws hub mutex poisoned");
         hub_state.viewer_tickets.insert(
             ticket.clone(),
             TicketInfo {
                 session_id: session_id.to_string(),
+                proctor_id: proctor_id.to_string(),
+                proctor_name: proctor_name.to_string(),
                 expires_at: now_ms() + VIEWER_TICKET_TTL_MS,
             },
         );
@@ -513,10 +709,10 @@ impl WsHub {
         let _ = self.shutdown_tx.send(true);
         let mut hub_state = self.state.lock().expect("ws hub mutex poisoned");
         for (_, publisher) in hub_state.publishers.drain() {
-            let _ = publisher.tx.send(OutboundFrame::Close(None));
+            publisher.tx.send(OutboundFrame::Close(None));
         }
         for (_, viewer) in hub_state.viewers.drain() {
-            let _ = viewer.tx.send(OutboundFrame::Close(None));
+            viewer.tx.send(OutboundFrame::Close(None));
         }
     }
 
@@ -588,22 +784,22 @@ impl WsHub {
         integrity_nonce: &str,
         session_id: &str,
     ) -> Option<String> {
-        if let (Some(stored_hash), Some(ws_hash)) = (stored_sha_norm, ws_sha) {
-            if stored_hash != ws_hash {
-                return Some(format!(
-                    "WebSocket 推流上报的客户端 SHA-256 ({ws_hash}) 与创建会话时 ({stored_hash}) 不一致，疑似会话令牌被盗用或客户端被替换"
-                ));
-            }
+        if let (Some(stored_hash), Some(ws_hash)) = (stored_sha_norm, ws_sha)
+            && stored_hash != ws_hash
+        {
+            return Some(format!(
+                "WebSocket 推流上报的客户端 SHA-256 ({ws_hash}) 与创建会话时 ({stored_hash}) 不一致，疑似会话令牌被盗用或客户端被替换"
+            ));
         }
-        if !ws_proof.is_empty() {
-            if let Some(check_hash) = ws_sha.or(stored_sha_norm) {
-                let expected_proof = compute_integrity_proof(check_hash, integrity_nonce, session_id);
-                if !expected_proof.is_empty() && !timing_safe_equal_str(ws_proof, &expected_proof) {
-                    return Some(
-                        "WebSocket 推流动态校验和证明 (integrityProof) 验证失败，疑似考生端被篡改或伪造上报"
-                            .to_string(),
-                    );
-                }
+        if !ws_proof.is_empty()
+            && let Some(check_hash) = ws_sha.or(stored_sha_norm)
+        {
+            let expected_proof = compute_integrity_proof(check_hash, integrity_nonce, session_id);
+            if !expected_proof.is_empty() && !timing_safe_equal_str(ws_proof, &expected_proof) {
+                return Some(
+                    "WebSocket 推流动态校验和证明 (integrityProof) 验证失败，疑似考生端被篡改或伪造上报"
+                        .to_string(),
+                );
             }
         }
         None
@@ -614,7 +810,7 @@ impl WsHub {
         &self,
         session_id: &str,
         conn_id: u64,
-        outbound_tx: &mpsc::UnboundedSender<OutboundFrame>,
+        outbound_tx: &FrameTx,
         expected_sha256: Option<String>,
         integrity_nonce: String,
         tamper_flagged: bool,
@@ -640,6 +836,7 @@ impl WsHub {
                 conn_id,
                 tx: outbound_tx.clone(),
                 last_heartbeat: now,
+                viewer_ids: HashSet::new(),
                 pending_shot: None,
                 last_display_list: None,
                 expected_sha256,
@@ -654,15 +851,30 @@ impl WsHub {
             outbound_tx,
             &json!({
                 "type": "auth_ok",
-                "capabilities": [CAP_BINARY_LIVE_FRAME, CAP_DEDUP_SHOT, CAP_INTEGRITY_CHALLENGE],
+                "capabilities": [
+                    CAP_BINARY_LIVE_FRAME,
+                    CAP_DEDUP_SHOT,
+                    CAP_INTEGRITY_CHALLENGE,
+                    CAP_PROCESS_LIST,
+                    CAP_VIOLATION_WARNING,
+                ],
             }),
         );
         send_json(outbound_tx, &capture_policy);
         if let Some(ref challenge) = initial_challenge {
             send_chunk_challenge(outbound_tx, challenge);
         }
-        for (viewer_id, viewer_entry) in &hub_state.viewers {
+        if let Some(queued_warnings) = hub_state.pending_warnings.remove(session_id) {
+            for warning_msg in queued_warnings {
+                send_json(outbound_tx, &warning_msg);
+            }
+        }
+        let HubState { publishers, viewers, .. } = &mut *hub_state;
+        let publisher = publishers.get_mut(session_id).expect("publisher just registered");
+        for (viewer_id, viewer_entry) in viewers.iter() {
             if viewer_entry.session_id == session_id {
+                publisher.viewer_ids.insert(viewer_id.clone());
+                viewer_entry.tx.finish_live();
                 send_json(&viewer_entry.tx, &json!({ "type": "publisher_online" }));
                 send_json(outbound_tx, &json!({ "type": "viewer_ready", "viewerId": viewer_id }));
             }
@@ -691,7 +903,7 @@ impl WsHub {
         &self,
         parsed: &Value,
         conn_id: u64,
-        outbound_tx: &mpsc::UnboundedSender<OutboundFrame>,
+        outbound_tx: &FrameTx,
     ) -> Option<ConnectionAuth> {
         let session_id = parsed.get("sessionId").and_then(|val| val.as_str()).unwrap_or("");
         let token = parsed.get("token").and_then(|val| val.as_str()).unwrap_or("");
@@ -739,27 +951,31 @@ impl WsHub {
         &self,
         parsed: &Value,
         conn_id: u64,
-        outbound_tx: &mpsc::UnboundedSender<OutboundFrame>,
+        outbound_tx: &FrameTx,
     ) -> Option<ConnectionAuth> {
         let session_id = parsed.get("sessionId").and_then(|val| val.as_str()).unwrap_or("");
         let ticket = parsed.get("ticket").and_then(|val| val.as_str()).unwrap_or("");
         let capabilities = parse_capabilities(parsed);
         let mut hub_state = self.state.lock().expect("ws hub mutex poisoned");
-        let is_valid = hub_state
+        let ticket_info = hub_state
             .viewer_tickets
             .remove(ticket)
-            .is_some_and(|info| info.session_id == session_id && info.expires_at >= now_ms());
-        if !is_valid {
+            .filter(|info| info.session_id == session_id && info.expires_at >= now_ms());
+        let Some(ticket_info) = ticket_info else {
             reject_connection(outbound_tx, "观看票据无效或已过期", 4003, "invalid ticket");
             return None;
-        }
+        };
         let viewer_id = random_b64url(12);
+        #[cfg(feature = "live-trace")]
+        outbound_tx.trace_viewer(&viewer_id);
         hub_state.viewers.insert(
             viewer_id.clone(),
             ViewerEntry {
                 conn_id,
                 tx: outbound_tx.clone(),
                 session_id: session_id.to_string(),
+                proctor_id: ticket_info.proctor_id,
+                proctor_name: ticket_info.proctor_name,
                 capabilities,
             },
         );
@@ -771,7 +987,8 @@ impl WsHub {
                 "capabilities": [CAP_BINARY_LIVE_FRAME],
             }),
         );
-        if let Some(publisher_entry) = hub_state.publishers.get(session_id) {
+        if let Some(publisher_entry) = hub_state.publishers.get_mut(session_id) {
+            publisher_entry.viewer_ids.insert(viewer_id.clone());
             send_json(&publisher_entry.tx, &json!({ "type": "viewer_ready", "viewerId": viewer_id }));
             if let Some(display_list) = &publisher_entry.last_display_list {
                 send_json(outbound_tx, display_list);
@@ -779,6 +996,14 @@ impl WsHub {
         } else {
             send_json(outbound_tx, &json!({ "type": "publisher_offline" }));
         }
+        let _ = self.admin_events_tx.send(
+            json!({
+                "kind": "watchers_updated",
+                "sessionId": session_id,
+                "at": now_ms(),
+            })
+            .to_string(),
+        );
         Some(ConnectionAuth { role: ClientRole::Viewer, bound_id: viewer_id })
     }
 
@@ -786,7 +1011,7 @@ impl WsHub {
         &self,
         text_payload: &str,
         conn_id: u64,
-        outbound_tx: &mpsc::UnboundedSender<OutboundFrame>,
+        outbound_tx: &FrameTx,
     ) -> Option<ConnectionAuth> {
         let Ok(parsed) = serde_json::from_str::<Value>(text_payload) else {
             reject_connection(outbound_tx, "认证消息格式无效", 4002, "invalid json");
@@ -824,8 +1049,10 @@ impl WsHub {
             return;
         }
         hub_state.publishers.remove(session_id);
+        hub_state.pending_process_requests.retain(|_, (sid, _)| sid != session_id);
         for viewer in hub_state.viewers.values() {
             if viewer.session_id == session_id {
+                viewer.tx.finish_live();
                 send_json(&viewer.tx, &json!({ "type": "publisher_offline" }));
             }
         }
@@ -834,14 +1061,23 @@ impl WsHub {
         );
     }
 
-    fn cleanup_disconnected_viewer(hub_state: &mut HubState, viewer_id: &str, conn_id: u64) {
+    fn cleanup_disconnected_viewer(&self, hub_state: &mut HubState, viewer_id: &str, conn_id: u64) {
         if !hub_state.viewers.get(viewer_id).is_some_and(|entry| entry.conn_id == conn_id) {
             return;
         }
         if let Some(removed) = hub_state.viewers.remove(viewer_id) {
-            if let Some(publisher) = hub_state.publishers.get(&removed.session_id) {
+            if let Some(publisher) = hub_state.publishers.get_mut(&removed.session_id) {
+                publisher.viewer_ids.remove(viewer_id);
                 send_json(&publisher.tx, &json!({ "type": "viewer_left", "viewerId": viewer_id }));
             }
+            let _ = self.admin_events_tx.send(
+                json!({
+                    "kind": "watchers_updated",
+                    "sessionId": removed.session_id,
+                    "at": now_ms(),
+                })
+                .to_string(),
+            );
         }
     }
 
@@ -850,12 +1086,14 @@ impl WsHub {
         let mut hub_state = self.state.lock().expect("ws hub mutex poisoned");
         match auth.role {
             ClientRole::Publisher => self.cleanup_disconnected_publisher(&mut hub_state, &auth.bound_id, conn_id),
-            ClientRole::Viewer => Self::cleanup_disconnected_viewer(&mut hub_state, &auth.bound_id, conn_id),
+            ClientRole::Viewer => self.cleanup_disconnected_viewer(&mut hub_state, &auth.bound_id, conn_id),
         }
     }
 
     async fn accept_ws_stream(stream: TcpStream) -> Option<WebSocketStream<TcpStream>> {
         let mut ws_config = WebSocketConfig::default();
+        ws_config.read_buffer_size = INITIAL_BUFFER_BYTES;
+        ws_config.write_buffer_size = INITIAL_BUFFER_BYTES;
         ws_config.max_message_size = Some(MAX_WS_FRAME_BYTES);
         ws_config.max_frame_size = Some(MAX_WS_FRAME_BYTES);
         tokio_tungstenite::accept_async_with_config(stream, Some(ws_config)).await.ok()
@@ -864,7 +1102,7 @@ impl WsHub {
     async fn handle_connection(self, stream: TcpStream, shutdown_rx: watch::Receiver<bool>) {
         let Some(ws_stream) = Self::accept_ws_stream(stream).await else { return };
         let (ws_sink, ws_source) = ws_stream.split();
-        let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<OutboundFrame>();
+        let (outbound_tx, outbound_rx) = frame_channel();
         let writer_handle = spawn_frame_writer(ws_sink, outbound_rx, outbound_to_tungstenite);
         let inbound_stream = ws_source.map(|res| res.map(tungstenite_to_inbound));
         self.drive_connection(inbound_stream, outbound_tx, writer_handle, shutdown_rx)
@@ -874,7 +1112,7 @@ impl WsHub {
     pub async fn handle_axum_socket(self, socket: AxumWebSocket) {
         let shutdown_rx = self.shutdown_tx.subscribe();
         let (ws_sink, ws_source) = socket.split();
-        let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<OutboundFrame>();
+        let (outbound_tx, outbound_rx) = frame_channel();
         let writer_handle = spawn_frame_writer(ws_sink, outbound_rx, outbound_to_axum);
         let inbound_stream = ws_source.map(|res| res.map(axum_to_inbound));
         self.drive_connection(inbound_stream, outbound_tx, writer_handle, shutdown_rx)
@@ -883,9 +1121,9 @@ impl WsHub {
 
     async fn drive_connection<S, E>(
         self,
-        mut ws_source: S,
-        outbound_tx: mpsc::UnboundedSender<OutboundFrame>,
-        writer_handle: tokio::task::JoinHandle<()>,
+        ws_source: S,
+        outbound_tx: FrameTx,
+        mut writer_handle: tokio::task::JoinHandle<()>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) where
         S: StreamExt<Item = Result<InboundFrame, E>> + Unpin,
@@ -894,72 +1132,76 @@ impl WsHub {
         let mut auth: Option<ConnectionAuth> = None;
         let auth_deadline = tokio::time::sleep(Duration::from_secs(AUTH_TIMEOUT_SECS));
         tokio::pin!(auth_deadline);
+        let mut ws_source = std::pin::pin!(ws_source.peekable());
 
         loop {
-            let incoming = if auth.is_none() {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => break,
-                    _ = &mut auth_deadline => {
-                        reject_connection(&outbound_tx, "认证超时", 4001, "auth timeout");
-                        break;
-                    }
-                    msg = ws_source.next() => msg,
+            let incoming = tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = &mut auth_deadline, if auth.is_none() => {
+                    reject_connection(&outbound_tx, "认证超时", 4001, "auth timeout");
+                    break;
                 }
-            } else {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => break,
-                    msg = ws_source.next() => msg,
+                _ = &mut writer_handle => {
+                    self.cleanup_disconnected_client(auth, conn_id);
+                    return;
                 }
+                msg = ws_source.next() => msg,
             };
             let Some(Ok(frame)) = incoming else { break };
-            if !self.process_ws_frame(frame, conn_id, &outbound_tx, &mut auth) {
-                break;
+            match frame {
+                InboundFrame::Ping(payload) => outbound_tx.send(OutboundFrame::Pong(payload)),
+                InboundFrame::Ignore => {}
+                InboundFrame::Close => break,
+                InboundFrame::Text(text) => {
+                    if let Some(client) = &auth {
+                        self.dispatch_authenticated_text(client, conn_id, &text);
+                    } else {
+                        auth = self.authenticate_text_message(&text, conn_id, &outbound_tx);
+                        if auth.is_none() {
+                            break;
+                        }
+                    }
+                }
+                InboundFrame::Binary(data) => {
+                    let Some(client) = &auth else {
+                        close_with(&outbound_tx, 4002, "expected auth json");
+                        break;
+                    };
+                    if client.role != ClientRole::Publisher {
+                        continue;
+                    }
+                    let sid = &client.bound_id;
+                    if is_live_payload(&data) {
+                        self.handle_binary_live_frame(sid, conn_id, &data);
+                        continue;
+                    }
+                    // One archive at a time. Let only consecutive LVF1 previews
+                    // pass it. next_if retains the first control, close or next
+                    // upload for the outer loop, after the archive response.
+                    let save = self.handle_screenshot_frame(sid, conn_id, data);
+                    tokio::pin!(save);
+                    loop {
+                        let next = tokio::select! {
+                            biased;
+                            _ = &mut save => break,
+                            item = ws_source.as_mut().next_if(|item| {
+                                matches!(item, Ok(InboundFrame::Binary(b)) if is_live_payload(b))
+                            }) => item,
+                        };
+                        let Some(Ok(InboundFrame::Binary(preview))) = next else {
+                            save.await;
+                            break;
+                        };
+                        self.handle_binary_live_frame(sid, conn_id, &preview);
+                    }
+                }
             }
         }
         self.cleanup_disconnected_client(auth, conn_id);
         drop(outbound_tx);
-        let _ = writer_handle.await;
-    }
-
-    fn process_ws_frame(
-        &self,
-        frame: InboundFrame,
-        conn_id: u64,
-        outbound_tx: &mpsc::UnboundedSender<OutboundFrame>,
-        auth: &mut Option<ConnectionAuth>,
-    ) -> bool {
-        match frame {
-            InboundFrame::Ping(payload) => {
-                let _ = outbound_tx.send(OutboundFrame::Pong(payload));
-                true
-            }
-            InboundFrame::Ignore => true,
-            InboundFrame::Close => false,
-            InboundFrame::Text(text_payload) => {
-                if let Some(current_auth) = auth.as_ref() {
-                    self.dispatch_authenticated_text(current_auth, conn_id, &text_payload);
-                    true
-                } else {
-                    *auth = self.authenticate_text_message(&text_payload, conn_id, outbound_tx);
-                    auth.is_some()
-                }
-            }
-            InboundFrame::Binary(binary_payload) => {
-                let Some(current_auth) = auth.as_ref() else {
-                    close_with(outbound_tx, 4002, "expected auth json");
-                    return false;
-                };
-                if current_auth.role == ClientRole::Publisher {
-                    if binary_payload.len() > LIVE_FRAME_HEADER_LEN
-                        && &binary_payload[0..4] == LIVE_FRAME_MAGIC
-                    {
-                        self.handle_binary_live_frame(&current_auth.bound_id, conn_id, &binary_payload);
-                    } else {
-                        self.handle_screenshot_frame(&current_auth.bound_id, conn_id, &binary_payload);
-                    }
-                }
-                true
-            }
+        // Allow pending close/error replies to flush, including failed authentication.
+        if tokio::time::timeout(Duration::from_secs(2), &mut writer_handle).await.is_err() {
+            writer_handle.abort();
         }
     }
 
@@ -973,22 +1215,22 @@ impl WsHub {
         }
         let heartbeat_sha = message.get("clientSha256").and_then(|val| val.as_str()).and_then(normalize_sha256);
         let heartbeat_proof = message.get("integrityProof").and_then(|val| val.as_str()).map(str::trim).unwrap_or("");
-        if let (Some(expected_sha), Some(reported_sha)) = (&publisher_entry.expected_sha256, &heartbeat_sha) {
-            if expected_sha != reported_sha {
-                return Some(format!(
-                    "运行期心跳检测到考生端可执行文件 SHA-256 发生变化：{expected_sha} -> {reported_sha}（疑似运行中替换/篡改）"
-                ));
-            }
+        if let (Some(expected_sha), Some(reported_sha)) = (&publisher_entry.expected_sha256, &heartbeat_sha)
+            && expected_sha != reported_sha
+        {
+            return Some(format!(
+                "运行期心跳检测到考生端可执行文件 SHA-256 发生变化：{expected_sha} -> {reported_sha}（疑似运行中替换/篡改）"
+            ));
         }
-        if !heartbeat_proof.is_empty() {
-            if let Some(expected_sha) = publisher_entry.expected_sha256.as_deref() {
-                let expected_proof =
-                    compute_integrity_proof(expected_sha, &publisher_entry.integrity_nonce, session_id);
-                if !expected_proof.is_empty() && !timing_safe_equal_str(heartbeat_proof, &expected_proof) {
-                    return Some(
-                        "运行期心跳动态校验和证明 (integrityProof) 校验失败，疑似客户端被篡改".to_string(),
-                    );
-                }
+        if !heartbeat_proof.is_empty()
+            && let Some(expected_sha) = publisher_entry.expected_sha256.as_deref()
+        {
+            let expected_proof =
+                compute_integrity_proof(expected_sha, &publisher_entry.integrity_nonce, session_id);
+            if !expected_proof.is_empty() && !timing_safe_equal_str(heartbeat_proof, &expected_proof) {
+                return Some(
+                    "运行期心跳动态校验和证明 (integrityProof) 校验失败，疑似客户端被篡改".to_string(),
+                );
             }
         }
         None
@@ -1072,7 +1314,7 @@ impl WsHub {
     }
 
     fn parse_pending_shot(
-        publisher_tx: &mpsc::UnboundedSender<OutboundFrame>,
+        publisher_tx: &FrameTx,
         message: &Value,
     ) -> Option<PendingShot> {
         let seq_val = message.get("seq");
@@ -1109,65 +1351,205 @@ impl WsHub {
         })
     }
 
-    fn handle_publisher_json(&self, session_id: &str, conn_id: u64, message: &Value) {
-        let mut hub_state = self.state.lock().expect("ws hub mutex poisoned");
-        let Some(publisher_entry) = hub_state.publishers.get_mut(session_id) else {
-            return;
+    fn record_warning_ack_event(&self, session_id: &str, message: &Value) {
+        let warning_id = message
+            .get("warningId")
+            .and_then(|val| val.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let now = now_ms();
+        let event_id = format!("warn-ack-{}", random_b64url(12));
+        let detail = if warning_id.is_empty() {
+            "考生已在客户端点击确认并知晓违规警告".to_string()
+        } else {
+            format!("考生已确认并知晓违规警告（警告编号：{warning_id}）")
         };
-        if publisher_entry.conn_id != conn_id {
-            return;
+        self.db.with_conn(|conn| {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO events (
+                    id, session_id, local_session_id, at, type, name, level, detail, url, tab_id, received_at
+                 ) VALUES (?1, ?2, '', ?3, 'proctor_warning_ack', '考生已确认违规警告', 'info', ?4, '', 0, ?3)",
+                rusqlite::params![event_id, session_id, now, detail],
+            );
+            let _ = conn.execute(
+                "UPDATE sessions SET last_event_at = ?1 WHERE id = ?2",
+                rusqlite::params![now, session_id],
+            );
+        });
+        let _ = self.admin_events_tx.send(
+            json!({
+                "kind": "events_updated",
+                "sessionId": session_id,
+                "hasAlert": false,
+                "at": now,
+            })
+            .to_string(),
+        );
+    }
+
+    fn normalize_process_list_payload(message: &Value) -> Value {
+        let captured_at = message
+            .get("capturedAt")
+            .and_then(|val| val.as_i64())
+            .unwrap_or_else(now_ms);
+        let raw_processes = message
+            .get("processes")
+            .and_then(|val| val.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let total_count = message
+            .get("totalCount")
+            .and_then(|val| val.as_u64())
+            .unwrap_or(raw_processes.len() as u64);
+        let mut normalized = Vec::with_capacity(raw_processes.len().min(500));
+        for proc_val in raw_processes.into_iter().take(500) {
+            let Some(obj) = proc_val.as_object() else { continue };
+            let pid = obj.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
+            let name: String = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(200)
+                .collect();
+            if name.is_empty() {
+                continue;
+            }
+            let cmdline: String = obj
+                .get("cmdline")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(400)
+                .collect();
+            let risk = match obj.get("risk").and_then(|v| v.as_str()).unwrap_or("none") {
+                "ai" => "ai",
+                "stealth" => "stealth",
+                _ => "none",
+            };
+            let risk_label: String = obj
+                .get("riskLabel")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(160)
+                .collect();
+            normalized.push(json!({
+                "pid": pid,
+                "name": name,
+                "cmdline": cmdline,
+                "risk": risk,
+                "riskLabel": risk_label,
+            }));
         }
-        let publisher_tx = publisher_entry.tx.clone();
-        if let Some(lost_shot) = publisher_entry.pending_shot.take() {
-            send_screenshot_error(&publisher_tx, json!(lost_shot.seq), "未收到截图二进制帧");
+        let flagged_count = normalized
+            .iter()
+            .filter(|item| item.get("risk").and_then(|v| v.as_str()).is_some_and(|r| r != "none"))
+            .count();
+        json!({
+            "capturedAt": captured_at,
+            "receivedAt": now_ms(),
+            "totalCount": total_count,
+            "flaggedCount": flagged_count,
+            "processes": normalized,
+        })
+    }
+
+    fn handle_publisher_json(&self, session_id: &str, conn_id: u64, message: &Value) {
+        let mut process_reply: Option<(oneshot::Sender<Value>, Value)> = None;
+        let mut should_record_warning_ack = false;
+        {
+            let mut hub_state = self.state.lock().expect("ws hub mutex poisoned");
+            let Some(publisher_entry) = hub_state.publishers.get_mut(session_id) else {
+                return;
+            };
+            if publisher_entry.conn_id != conn_id {
+                return;
+            }
+            let publisher_tx = publisher_entry.tx.clone();
+            if let Some(lost_shot) = publisher_entry.pending_shot.take() {
+                send_screenshot_error(&publisher_tx, json!(lost_shot.seq), "未收到截图二进制帧");
+            }
+            match message.get("type").and_then(|val| val.as_str()).unwrap_or("") {
+                "heartbeat" => self.handle_publisher_heartbeat(publisher_entry, session_id, message),
+                "integrity_challenge_response" => {
+                    self.handle_integrity_challenge_response(publisher_entry, session_id, message);
+                }
+                "screenshot_start" => {
+                    publisher_entry.pending_shot = Self::parse_pending_shot(&publisher_tx, message);
+                }
+                "offer" | "ice" => forward_to_session_viewers(&hub_state.viewers, session_id, message, true),
+                "live_frame" => forward_to_session_viewers(&hub_state.viewers, session_id, message, false),
+                "display_list" => {
+                    publisher_entry.last_display_list = Some(message.clone());
+                    forward_to_session_viewers(&hub_state.viewers, session_id, message, false);
+                }
+                "process_list" => {
+                    let normalized = Self::normalize_process_list_payload(message);
+                    hub_state
+                        .cached_process_lists
+                        .insert(session_id.to_string(), normalized.clone());
+                    if let Some(req_id) = message.get("requestId").and_then(|v| v.as_str()) {
+                        let matches_session = hub_state
+                            .pending_process_requests
+                            .get(req_id)
+                            .is_some_and(|(sid, _)| sid == session_id);
+                        if matches_session
+                            && let Some((_, tx)) = hub_state.pending_process_requests.remove(req_id)
+                        {
+                            process_reply = Some((tx, normalized));
+                        }
+                    }
+                }
+                "warning_ack" => {
+                    should_record_warning_ack = true;
+                }
+                _ => {}
+            }
         }
-        match message.get("type").and_then(|val| val.as_str()).unwrap_or("") {
-            "heartbeat" => self.handle_publisher_heartbeat(publisher_entry, session_id, message),
-            "integrity_challenge_response" => {
-                self.handle_integrity_challenge_response(publisher_entry, session_id, message);
-            }
-            "screenshot_start" => {
-                publisher_entry.pending_shot = Self::parse_pending_shot(&publisher_tx, message);
-            }
-            "offer" | "ice" => forward_to_session_viewers(&hub_state.viewers, session_id, message, true),
-            "live_frame" => forward_to_session_viewers(&hub_state.viewers, session_id, message, false),
-            "display_list" => {
-                publisher_entry.last_display_list = Some(message.clone());
-                forward_to_session_viewers(&hub_state.viewers, session_id, message, false);
-            }
-            _ => {}
+        if let Some((tx, snapshot)) = process_reply {
+            let _ = tx.send(snapshot);
+        }
+        if should_record_warning_ack {
+            self.record_warning_ack_event(session_id, message);
         }
     }
 
-    fn handle_binary_live_frame(&self, session_id: &str, conn_id: u64, payload: &[u8]) {
+    fn handle_binary_live_frame(&self, session_id: &str, conn_id: u64, payload: &Bytes) {
         let Some((display_index, captured_at, jpeg)) = parse_binary_live_frame(payload) else {
             return;
         };
-        let hub_state = self.state.lock().expect("ws hub mutex poisoned");
-        let Some(publisher_entry) = hub_state.publishers.get(session_id) else {
-            return;
-        };
-        if publisher_entry.conn_id != conn_id {
+        #[cfg(feature = "live-trace")]
+        trace::mark("live", session_id, captured_at);
+        let mut legacy = Vec::new();
+        {
+            let hub = self.state.lock().expect("ws hub mutex poisoned");
+            let Some(publisher) = hub.publishers.get(session_id).filter(|p| p.conn_id == conn_id) else {
+                return;
+            };
+            for id in &publisher.viewer_ids {
+                let Some(viewer) = hub.viewers.get(id) else { continue };
+                if viewer.capabilities.contains(CAP_BINARY_LIVE_FRAME) {
+                    viewer.tx.send_live(OutboundFrame::Binary(payload.clone()));
+                } else {
+                    legacy.push(id.clone());
+                }
+            }
+        }
+        if legacy.is_empty() {
             return;
         }
-        let mut legacy_json_cache: Option<String> = None;
-        for viewer in hub_state.viewers.values() {
-            if viewer.session_id != session_id {
-                continue;
-            }
-            if viewer.capabilities.contains(CAP_BINARY_LIVE_FRAME) {
-                let _ = viewer.tx.send(OutboundFrame::Binary(payload.to_vec()));
-            } else {
-                let text = legacy_json_cache.get_or_insert_with(|| {
-                    json!({
-                        "type": "live_frame",
-                        "data": BASE64_STD.encode(jpeg),
-                        "displayIndex": display_index,
-                        "capturedAt": captured_at,
-                    })
-                    .to_string()
-                });
-                let _ = viewer.tx.send(OutboundFrame::Text(text.clone()));
+        // Expensive fallback for old browsers stays off the global hub lock.
+        let text = json!({
+            "type": "live_frame", "data": BASE64_STD.encode(jpeg),
+            "displayIndex": display_index, "capturedAt": captured_at,
+        }).to_string();
+        let hub = self.state.lock().expect("ws hub mutex poisoned");
+        if hub.publishers.get(session_id).is_some_and(|p| p.conn_id == conn_id) {
+            for id in legacy {
+                if let Some(viewer) = hub.viewers.get(&id).filter(|v| v.session_id == session_id) {
+                    viewer.tx.send_live(OutboundFrame::Text(text.clone()));
+                }
             }
         }
     }
@@ -1204,15 +1586,18 @@ impl WsHub {
         let file_name = format!("{:06}.jpg", pending.seq);
         fs::write(session_dir.join(&file_name), data)
             .map_err(|err| format!("写入截图文件失败：{err}"))?;
+        #[cfg(feature = "live-trace")]
+        trace::mark("file", session_id, pending.seq);
 
         let rel_path = format!("{session_id}/{file_name}");
         let received_at = now_ms();
         self.db
             .with_conn(|conn| {
-                conn.execute(
+                conn.prepare_cached(
                     "INSERT OR REPLACE INTO screenshots (
                         session_id, seq, event_id, burst_index, captured_at, url, file, bytes, received_at
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )?.execute(
                     rusqlite::params![
                         session_id, pending.seq, pending.event_id, pending.burst_index,
                         pending.captured_at, pending.url, rel_path, data.len() as i64, received_at,
@@ -1223,7 +1608,7 @@ impl WsHub {
         Ok(received_at)
     }
 
-    fn handle_screenshot_frame(&self, session_id: &str, conn_id: u64, data: &[u8]) {
+    async fn handle_screenshot_frame(&self, session_id: &str, conn_id: u64, data: Bytes) {
         let (pending, publisher_tx) = {
             let mut hub_state = self.state.lock().expect("ws hub mutex poisoned");
             let Some(publisher_entry) = hub_state.publishers.get_mut(session_id) else {
@@ -1236,23 +1621,48 @@ impl WsHub {
         };
         let Some(pending) = pending else { return };
 
-        if let Err(err_msg) = validate_screenshot_frame(data, &pending) {
+        if let Err(err_msg) = validate_screenshot_frame(&data, &pending) {
             send_screenshot_error(&publisher_tx, json!(pending.seq), err_msg);
             return;
         }
-        let received_at = match self.persist_screenshot_file_and_record(session_id, &pending, data) {
+        // Bound concurrent file and SQLite I/O across all publishers.
+        #[cfg(feature = "live-trace")]
+        trace::mark("shot", session_id, pending.seq);
+        let Ok(permit) = self.shot_writers.clone().acquire_owned().await else { return };
+        #[cfg(feature = "live-trace")]
+        trace::mark("permit", session_id, pending.seq);
+        let hub = self.clone();
+        let sid = session_id.to_owned();
+        let seq = pending.seq;
+        let saved = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let current = hub.state.lock().expect("ws hub mutex poisoned")
+                .publishers.get(&sid).is_some_and(|entry| entry.conn_id == conn_id);
+            if !current {
+                return Err("推流连接已更换".to_string());
+            }
+            #[cfg(feature = "live-trace")]
+            trace::mark("persist", &sid, seq);
+            let result = hub.persist_screenshot_file_and_record(&sid, &pending, &data);
+            #[cfg(feature = "live-trace")]
+            trace::mark(if result.is_ok() { "saved" } else { "failed" }, &sid, seq);
+            result
+        }).await.unwrap_or_else(|_| Err("截图存储任务中断".to_string()));
+        let received_at = match saved {
             Ok(ts) => ts,
             Err(err_msg) => {
-                send_screenshot_error(&publisher_tx, json!(pending.seq), err_msg);
+                send_screenshot_error(&publisher_tx, json!(seq), err_msg);
                 return;
             }
         };
-        send_json(&publisher_tx, &json!({ "type": "screenshot_ack", "seq": pending.seq }));
+        #[cfg(feature = "live-trace")]
+        trace::mark("ack", session_id, seq);
+        send_json(&publisher_tx, &json!({ "type": "screenshot_ack", "seq": seq }));
         let _ = self.admin_events_tx.send(
             json!({
                 "kind": "screenshot_saved",
                 "sessionId": session_id,
-                "seq": pending.seq,
+                "seq": seq,
                 "at": received_at,
             })
             .to_string(),

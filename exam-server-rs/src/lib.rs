@@ -8,6 +8,7 @@ pub mod netaddr;
 pub mod plugin_builder;
 pub mod policy;
 pub mod risk;
+mod session_stats;
 pub mod ws;
 
 use axum::extract::DefaultBodyLimit;
@@ -32,21 +33,34 @@ use ws::{axum_ws_handler, WsHub};
 
 const ADMIN_INDEX_HTML: &str = include_str!("../public/admin/index.html");
 const ADMIN_STYLE_CSS: &str = include_str!("../public/admin/style.css");
-const ADMIN_APP_JS: &str = include_str!("../public/admin/app.js");
-const ADMIN_LOGO_PNG: &[u8] = include_bytes!("../public/admin/logo.png");
+const ADMIN_LOGO_PNG: &[u8] = include_bytes!("../../assets/logo.png");
 const JS_CONTENT_TYPE: &str = "application/javascript; charset=utf-8";
 
+// Derive each public URL and embedded source from the same relative path.
+macro_rules! admin_js {
+    ($file:literal) => {
+        (concat!("/admin/", $file), include_str!(concat!("../public/admin/", $file)))
+    };
+}
+
 const ADMIN_JS_MODULES: &[(&str, &str)] = &[
-    ("/admin/js/api.js", include_str!("../public/admin/js/api.js")),
-    ("/admin/js/ui.js", include_str!("../public/admin/js/ui.js")),
-    ("/admin/js/lightbox.js", include_str!("../public/admin/js/lightbox.js")),
-    ("/admin/js/alerts.js", include_str!("../public/admin/js/alerts.js")),
-    ("/admin/js/live.js", include_str!("../public/admin/js/live.js")),
-    ("/admin/js/views/login.js", include_str!("../public/admin/js/views/login.js")),
-    ("/admin/js/views/sessions.js", include_str!("../public/admin/js/views/sessions.js")),
-    ("/admin/js/views/detail.js", include_str!("../public/admin/js/views/detail.js")),
-    ("/admin/js/views/settings.js", include_str!("../public/admin/js/views/settings.js")),
-    ("/admin/js/views/maintenance.js", include_str!("../public/admin/js/views/maintenance.js")),
+    admin_js!("app.js"),
+    admin_js!("js/api.js"),
+    admin_js!("js/ui.js"),
+    admin_js!("js/lightbox.js"),
+    admin_js!("js/alerts.js"),
+    admin_js!("js/live.js"),
+    admin_js!("js/views/login.js"),
+    admin_js!("js/views/sessions.js"),
+    admin_js!("js/views/session-list.js"),
+    admin_js!("js/views/session-model.js"),
+    admin_js!("js/views/detail.js"),
+    admin_js!("js/views/detail-history.js"),
+    admin_js!("js/views/detail-processes.js"),
+    admin_js!("js/views/admin-forms.js"),
+    admin_js!("js/views/proctors.js"),
+    admin_js!("js/views/settings.js"),
+    admin_js!("js/views/maintenance.js"),
 ];
 
 pub struct ServerHandle {
@@ -111,7 +125,6 @@ fn build_admin_static_router() -> Router {
         .route("/admin/", get(|| async { static_asset("text/html; charset=utf-8", ADMIN_INDEX_HTML) }))
         .route("/admin/index.html", get(|| async { static_asset("text/html; charset=utf-8", ADMIN_INDEX_HTML) }))
         .route("/admin/style.css", get(|| async { static_asset("text/css; charset=utf-8", ADMIN_STYLE_CSS) }))
-        .route("/admin/app.js", get(|| async { static_asset(JS_CONTENT_TYPE, ADMIN_APP_JS) }))
         .route("/admin/logo.png", get(|| async { static_bytes("image/png", ADMIN_LOGO_PNG) }))
         .route("/favicon.ico", get(|| async { static_bytes("image/png", ADMIN_LOGO_PNG) }));
     for &(route_path, source_body) in ADMIN_JS_MODULES {
@@ -129,34 +142,6 @@ fn build_http_app(api_router: Router, admin_router: Router, ws_hub: WsHub) -> Ro
         .nest("/api", api_router)
         .nest("/admin/api", admin_router)
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
-}
-
-fn build_admin_router_for_server(
-    server_config: &ServerConfig,
-    db: &DbPool,
-    policy_store: &PolicyStore,
-    ws_hub: &WsHub,
-    actual_ws_port: u16,
-    actual_http_port: u16,
-    advertised_host: &PublicHost,
-    server_integrity: &ServerIntegrity,
-    admin_events_tx: tokio::sync::broadcast::Sender<String>,
-) -> Router {
-    create_admin_router(AdminState::new(
-        db.clone(),
-        policy_store.clone(),
-        ws_hub.clone(),
-        server_config.data_dir.clone(),
-        server_config.screenshots_dir.clone(),
-        server_config.db_file.clone(),
-        server_config.admin_password.clone(),
-        actual_ws_port,
-        Arc::new(Mutex::new(actual_http_port)),
-        advertised_host.clone(),
-        server_config.plugin_template_dir.clone(),
-        server_integrity.clone(),
-        admin_events_tx,
-    ))
 }
 
 fn spawn_http_server(
@@ -217,10 +202,21 @@ pub async fn create_server(overrides: ServerOverrides) -> Result<ServerHandle, S
         db: db.clone(), policy_store: policy_store.clone(),
         server_integrity: server_integrity.clone(), admin_events_tx: admin_events_tx.clone(),
     });
-    let admin_router = build_admin_router_for_server(
-        &server_config, &db, &policy_store, &ws_hub, actual_ws_port, actual_http_port,
-        &advertised_host, &server_integrity, admin_events_tx,
-    );
+    let admin_router = create_admin_router(AdminState::new(
+        db.clone(),
+        policy_store.clone(),
+        ws_hub.clone(),
+        server_config.data_dir.clone(),
+        server_config.screenshots_dir.clone(),
+        server_config.db_file.clone(),
+        server_config.admin_password.clone(),
+        actual_ws_port,
+        Arc::new(Mutex::new(actual_http_port)),
+        advertised_host.clone(),
+        server_config.plugin_template_dir.clone(),
+        server_integrity.clone(),
+        admin_events_tx,
+    ));
     let (shutdown_tx, http_task) = spawn_http_server(
         listener,
         build_http_app(api_router, admin_router, ws_hub.clone()),

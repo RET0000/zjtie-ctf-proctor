@@ -86,10 +86,11 @@ export function updateLiveMetricsUi(liveCtx) {
     liveCtx.frameTimestamps.shift();
   }
   const lagSec = Math.max(0, (now - liveCtx.lastFrameAt) / 1000);
-  const spanSec = liveCtx.frameTimestamps.length > 1
-    ? Math.max(0.5, (now - liveCtx.frameTimestamps[0]) / 1000)
-    : 1;
-  const fps = liveCtx.frameTimestamps.length > 0 ? liveCtx.frameTimestamps.length / spanSec : 0;
+  // N samples cover N-1 frame intervals. A timer tick between arrivals must
+  // not change the measured arrival rate of a steady 2 fps stream.
+  const samples = liveCtx.frameTimestamps;
+  const span = samples.at(-1) - samples[0];
+  const fps = span > 0 ? (samples.length - 1) * 1000 / span : 0;
   const isStalled = liveCtx.sessionStatus !== "ended" && lagSec > 5;
   const resPrefix = liveCtx.frameWidth > 0 && liveCtx.frameHeight > 0
     ? `${liveCtx.frameWidth}×${liveCtx.frameHeight} · `
@@ -275,6 +276,12 @@ function buildViewerWsUrl(meta) {
 
 export function resetViewerConnection(liveCtx) {
   cancelLiveReconnect(liveCtx);
+  liveCtx.connectionGeneration++;
+  liveCtx.frameTimestamps.length = 0;
+  liveCtx.lastFrameAt = 0;
+  liveCtx.hasReceivedFrame = false;
+  liveCtx.frameWidth = liveCtx.frameHeight = 0;
+  updateLiveMetricsUi(liveCtx);
   const oldSocket = liveCtx.viewerSocket;
   liveCtx.viewerSocket = null;
   try { liveCtx.peerConnection?.close(); } catch {}
@@ -290,6 +297,7 @@ export function resetViewerConnection(liveCtx) {
 function bindViewerSocketHandlers(liveCtx, viewerSocket, sessionId, ticket) {
   const pendingIce = [];
   viewerSocket.onopen = () => {
+    if (liveCtx.closed || liveCtx.viewerSocket !== viewerSocket) return;
     viewerSocket.send(JSON.stringify({
       type: "auth", role: "viewer", sessionId, ticket, capabilities: ["binary_live_frame"],
     }));
@@ -297,7 +305,11 @@ function bindViewerSocketHandlers(liveCtx, viewerSocket, sessionId, ticket) {
   viewerSocket.onmessage = async (wsEvent) => {
     if (liveCtx.closed || liveCtx.viewerSocket !== viewerSocket) return;
     if (wsEvent.data instanceof ArrayBuffer) { renderBinaryLiveFrame(liveCtx, wsEvent.data); return; }
-    if (wsEvent.data instanceof Blob) { renderBinaryLiveFrame(liveCtx, await wsEvent.data.arrayBuffer()); return; }
+    if (wsEvent.data instanceof Blob) {
+      const buffer = await wsEvent.data.arrayBuffer();
+      if (!liveCtx.closed && liveCtx.viewerSocket === viewerSocket) renderBinaryLiveFrame(liveCtx, buffer);
+      return;
+    }
     if (typeof wsEvent.data !== "string") return;
     try { await handleViewerSignalingMessage(liveCtx, JSON.parse(wsEvent.data), pendingIce); } catch {}
   };
@@ -317,18 +329,20 @@ export async function connectViewerLiveStream(liveCtx, sessionId, meta, manualRe
   liveCtx.sessionId = sessionId;
   liveCtx.meta = meta;
   resetViewerConnection(liveCtx);
+  const generation = liveCtx.connectionGeneration;
+  const obsolete = () => liveCtx.closed || generation !== liveCtx.connectionGeneration;
   liveCtx.videoStatus.textContent = "正在申请观看票据…";
   try {
     const { ticket } = await apiFetch(`/admin/api/sessions/${encodeURIComponent(sessionId)}/viewer-ticket`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
     });
-    if (liveCtx.closed) return;
+    if (obsolete()) return;
     const viewerSocket = new WebSocket(buildViewerWsUrl(meta));
     viewerSocket.binaryType = "arraybuffer";
     liveCtx.viewerSocket = viewerSocket;
     bindViewerSocketHandlers(liveCtx, viewerSocket, sessionId, ticket);
   } catch (err) {
-    if (liveCtx.closed || err.message === "未登录") return;
+    if (obsolete() || err.message === "未登录") return;
     scheduleLiveReconnect(liveCtx, err.message || "无法连接直播");
   }
 }
@@ -395,7 +409,7 @@ export function createDetailLiveContext(session, device, reconnectBtn) {
   const savedQuality = ["sd", "hd", "uhd"].includes(adminPrefs.liveQuality) ? adminPrefs.liveQuality : "hd";
   const liveCtx = {
     closed: false, sessionId: session.id, sessionStatus: session.status, meta: null,
-    peerConnection: null, viewerSocket: null, liveObjectUrl: null,
+    peerConnection: null, viewerSocket: null, liveObjectUrl: null, connectionGeneration: 0,
     reconnectAttempt: 0, reconnectTimer: null, frameTimestamps: [], lastFrameAt: 0, hasReceivedFrame: false,
     frameWidth: 0, frameHeight: 0, liveQuality: savedQuality,
     videoEl, liveImgEl, videoStatus, videoMetricsEl, videoBox, fullscreenBtn,

@@ -1,4 +1,6 @@
-﻿$ErrorActionPreference = "Stop"
+﻿param([switch]$WindowsOnly)
+
+$ErrorActionPreference = "Stop"
 
 # Auto-locate Rust cargo & Visual Studio MSVC linker + Windows SDK
 $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
@@ -43,39 +45,77 @@ if (-not (Get-Command link.exe -ErrorAction SilentlyContinue)) {
 $distWin = Join-Path $PSScriptRoot "dist\windows"
 $distLinux = Join-Path $PSScriptRoot "dist\linux"
 $distMac = Join-Path $PSScriptRoot "dist\macos"
-New-Item -ItemType Directory -Force -Path $distWin | Out-Null
 
-if (Get-Command node -ErrorAction SilentlyContinue) {
-    node --check "$PSScriptRoot\exam-server-rs\public\admin\app.js"
-    if ($LASTEXITCODE -ne 0) { throw "admin app.js syntax check failed" }
+$targetDir = if ($env:CARGO_TARGET_DIR) {
+    $env:CARGO_TARGET_DIR
+} elseif ($PSScriptRoot -match '[^\x00-\x7F]' -and $env:TEMP -and $env:TEMP -notmatch '[^\x00-\x7F]') {
+    # MSVC may fail to write debug records (D8050) for native crates in non-ASCII paths.
+    # Separate the cache of each checkout, including copies built at the same time.
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $key = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($PSScriptRoot))).Replace("-", "").Substring(0, 12)
+        Join-Path $env:TEMP "zjtie-exam-$key"
+    } finally {
+        $sha.Dispose()
+    }
+} else {
+    Join-Path $PSScriptRoot "target"
+}
+Write-Host "Cargo target directory: $targetDir"
+$manifest = Join-Path $PSScriptRoot "Cargo.toml"
+$config = Join-Path $PSScriptRoot "exam-client-rs\config.default.json"
+$names = @("exam-server-rs.exe", "exam-client-rs.exe")
+$extras = @("start-local.cmd", "README.txt")
+$expected = $names + $extras + @("config.json", "SHA256SUMS.txt")
+
+# A previously launched server can leave private records in a release directory.
+if (Test-Path -LiteralPath $distWin) {
+    if ((Get-Item -LiteralPath $distWin -Force).LinkType) { throw "Refusing to package a linked directory: $distWin" }
+    foreach ($file in Get-ChildItem -LiteralPath $distWin -Force) {
+        if ($file.PSIsContainer -or $file.LinkType -or $file.Name -notin $expected) {
+            throw "Unexpected files in $distWin. Save runtime data elsewhere before packaging."
+        }
+        if ($file.Name -eq "config.json" -and (Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $config).Hash) {
+            throw "Preserve your customized config.json outside $distWin before packaging."
+        }
+        if ($file.Name -in $extras -and (Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath "$PSScriptRoot\scripts\windows\$($file.Name)").Hash) {
+            throw "Preserve your customized $($file.Name) outside $distWin before packaging."
+        }
+    }
 }
 
-Write-Host "=== [1/3 Windows] Running exam-server-rs clippy, tests & release build ===" -ForegroundColor Cyan
-cargo clippy --all-targets --manifest-path "$PSScriptRoot\exam-server-rs\Cargo.toml"
-if ($LASTEXITCODE -ne 0) { throw "exam-server-rs clippy failed" }
-cargo test --manifest-path "$PSScriptRoot\exam-server-rs\Cargo.toml"
-if ($LASTEXITCODE -ne 0) { throw "exam-server-rs tests failed" }
-cargo build --release --manifest-path "$PSScriptRoot\exam-server-rs\Cargo.toml"
-if ($LASTEXITCODE -ne 0) { throw "exam-server-rs release build failed" }
+if (Get-Command node -ErrorAction SilentlyContinue) {
+    node "$PSScriptRoot\scripts\check-js.cjs"
+    if ($LASTEXITCODE -ne 0) { throw "JavaScript syntax check failed" }
+}
 
-Write-Host "=== [1/3 Windows] Running exam-client-rs clippy, tests & release build ===" -ForegroundColor Cyan
-cargo clippy --all-targets --manifest-path "$PSScriptRoot\exam-client-rs\Cargo.toml"
-if ($LASTEXITCODE -ne 0) { throw "exam-client-rs clippy failed" }
-cargo test --manifest-path "$PSScriptRoot\exam-client-rs\Cargo.toml"
-if ($LASTEXITCODE -ne 0) { throw "exam-client-rs tests failed" }
-cargo build --release --manifest-path "$PSScriptRoot\exam-client-rs\Cargo.toml"
-if ($LASTEXITCODE -ne 0) { throw "exam-client-rs release build failed" }
+Write-Host "=== Windows workspace checks and release build ===" -ForegroundColor Cyan
+$options = @("--locked", "--workspace", "--manifest-path", $manifest, "--target-dir", $targetDir)
+cargo clippy --all-targets @options
+if ($LASTEXITCODE -ne 0) { throw "Clippy failed" }
+cargo test @options
+if ($LASTEXITCODE -ne 0) { throw "Tests failed" }
+cargo build --release @options
+if ($LASTEXITCODE -ne 0) { throw "Release build failed" }
 
-Copy-Item "$PSScriptRoot\exam-server-rs\target\release\exam-server-rs.exe" "$distWin\exam-server-rs.exe" -Force
-Copy-Item "$PSScriptRoot\exam-client-rs\target\release\exam-client-rs.exe" "$distWin\exam-client-rs.exe" -Force
-Copy-Item "$PSScriptRoot\exam-client-rs\config.default.json" "$distWin\config.json" -Force
-
-# Generate SHA256SUMS.txt for Windows binaries (paste directly into Admin UI -> Checksum Whitelist)
-$winSumLines = @(
-    "$((Get-FileHash "$distWin\exam-server-rs.exe" -Algorithm SHA256).Hash.ToLower())  exam-server-rs.exe",
-    "$((Get-FileHash "$distWin\exam-client-rs.exe" -Algorithm SHA256).Hash.ToLower())  exam-client-rs.exe"
-)
-Set-Content -Path "$distWin\SHA256SUMS.txt" -Value $winSumLines -Encoding UTF8
+New-Item -ItemType Directory -Force -Path $distWin | Out-Null
+$hashes = foreach ($name in $names) {
+    Copy-Item -LiteralPath "$targetDir\release\$name" -Destination $distWin -Force
+    "$((Get-FileHash -LiteralPath "$distWin\$name").Hash.ToLowerInvariant())  $name"
+}
+Copy-Item -LiteralPath $config -Destination "$distWin\config.json" -Force
+foreach ($name in $extras) {
+    Copy-Item -LiteralPath "$PSScriptRoot\scripts\windows\$name" -Destination $distWin -Force
+}
+Set-Content -LiteralPath "$distWin\SHA256SUMS.txt" -Value $hashes -Encoding ascii
+Write-Host "Windows release in $distWin"
+$hashes
+$zip = Join-Path $PSScriptRoot "dist\zjtie-exam-windows-x86_64.zip"
+$files = $expected | ForEach-Object { Join-Path $distWin $_ }
+Compress-Archive -LiteralPath $files -DestinationPath $zip -Force
+Write-Host "Windows ZIP: $zip"
+Write-Host "SHA-256: $((Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant())"
+if ($WindowsOnly) { return }
 
 Write-Host "`n=== [2/3 Linux & Debian] Attempting Debian server (.deb) + Linux client release build ===" -ForegroundColor Cyan
 $linuxBuilt = $false
@@ -93,14 +133,14 @@ if (Get-Command docker -ErrorAction SilentlyContinue) {
 if ($dockerReady) {
     Write-Host "Using Docker container (rust:bookworm / Debian 12) to build Debian server (.deb) + Linux client..." -ForegroundColor Yellow
     New-Item -ItemType Directory -Force -Path $distLinux | Out-Null
-    & docker run --rm -v "${PSScriptRoot}:/work" -w /work rust:bookworm bash -lc "apt-get update -qq && apt-get install -y -qq pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgl1-mesa-dev dpkg-dev >/dev/null && chmod +x ./build-linux.sh ./build-debian.sh && ./build-linux.sh"
+    & docker run --rm -e CARGO_TARGET_DIR=/tmp/target -v "${PSScriptRoot}:/work" -w /work rust:bookworm bash -lc "apt-get update -qq && apt-get install -y -qq pkg-config libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgl1-mesa-dev dpkg-dev >/dev/null && bash ./build-linux.sh"
     if ($LASTEXITCODE -eq 0) { $linuxBuilt = $true }
 } elseif ((Get-Command cargo-zigbuild -ErrorAction SilentlyContinue) -and (Get-Command zig -ErrorAction SilentlyContinue)) {
     Write-Host "Using cargo-zigbuild to cross-compile exam-server-rs for x86_64-unknown-linux-gnu..." -ForegroundColor Yellow
     New-Item -ItemType Directory -Force -Path $distLinux | Out-Null
-    cargo zigbuild --release --target x86_64-unknown-linux-gnu --manifest-path "$PSScriptRoot\exam-server-rs\Cargo.toml"
+    cargo zigbuild --locked --target-dir $targetDir --release --target x86_64-unknown-linux-gnu --manifest-path "$PSScriptRoot\exam-server-rs\Cargo.toml"
     if ($LASTEXITCODE -eq 0) {
-        Copy-Item "$PSScriptRoot\exam-server-rs\target\x86_64-unknown-linux-gnu\release\exam-server-rs" "$distLinux\exam-server-rs" -Force
+        Copy-Item "$targetDir\x86_64-unknown-linux-gnu\release\exam-server-rs" "$distLinux\exam-server-rs" -Force
         $linuxBuilt = $true
     }
 }
@@ -109,26 +149,18 @@ if (-not $linuxBuilt) {
     Write-Host "[Skipped Debian/Linux] 启动 Docker Desktop 后重跑本脚本即可自动产出 Debian 服务端 (.deb + ELF) 与 Linux 考生端，或在 Debian/Linux 上执行 ./build-linux.sh，或通过 GitHub Actions (.github/workflows/build-release.yml) 云端自动构建。" -ForegroundColor DarkYellow
 }
 
-Write-Host "`n=== [3/3 macOS] Attempting macOS (arm64/x86_64) release build ===" -ForegroundColor Cyan
+Write-Host "`n=== [3/3 macOS] Attempting macOS (arm64) release build ===" -ForegroundColor Cyan
 $macBuilt = $false
 if ((Get-Command cargo-zigbuild -ErrorAction SilentlyContinue) -and (Get-Command zig -ErrorAction SilentlyContinue) -and $env:SDKROOT -and (Test-Path $env:SDKROOT)) {
     Write-Host "Using cargo-zigbuild + SDKROOT=$($env:SDKROOT) to cross-compile macOS..." -ForegroundColor Yellow
     New-Item -ItemType Directory -Force -Path $distMac | Out-Null
-    cargo zigbuild --release --target aarch64-apple-darwin --manifest-path "$PSScriptRoot\exam-server-rs\Cargo.toml"
+    cargo zigbuild --locked --target-dir $targetDir --release --target aarch64-apple-darwin --manifest-path "$PSScriptRoot\exam-server-rs\Cargo.toml"
     if ($LASTEXITCODE -eq 0) {
-        Copy-Item "$PSScriptRoot\exam-server-rs\target\aarch64-apple-darwin\release\exam-server-rs" "$distMac\exam-server-rs-arm64" -Force
+        Copy-Item "$targetDir\aarch64-apple-darwin\release\exam-server-rs" "$distMac\exam-server-rs-arm64" -Force
         $macBuilt = $true
     }
 }
 
 if (-not $macBuilt) {
-    Write-Host "[Skipped macOS] Windows 本机缺少 Apple macOS SDK / Xcode 链接器；请在 Mac 上执行 ./build-macos.sh，或推送代码至 GitHub 自动运行 .github/workflows/build-release.yml 同时产出 macOS (arm64+x86_64) 与 Linux 成品。" -ForegroundColor DarkYellow
+    Write-Host "[Skipped macOS] Windows 本机缺少 Apple macOS SDK / Xcode 链接器；请在 Mac 上执行 ./build-macos.sh，或推送代码至 GitHub 自动运行 .github/workflows/build-release.yml 同时产出 macOS (arm64) 与 Linux 成品。" -ForegroundColor DarkYellow
 }
-
-Write-Host "`nBuild summary:" -ForegroundColor Green
-Get-ChildItem "$PSScriptRoot\dist" -Recurse -File |
-    Select-Object FullName, @{Name="SizeMB";Expression={[math]::Round($_.Length / 1MB, 2)}} |
-    Format-Table -AutoSize
-
-Write-Host "SHA-256 Checksums (dist/windows/SHA256SUMS.txt):" -ForegroundColor Cyan
-Get-Content "$distWin\SHA256SUMS.txt" | ForEach-Object { Write-Host "  $_" }

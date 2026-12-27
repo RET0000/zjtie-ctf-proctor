@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use url::Url;
 
 const DEFAULT_CONFIG_JSON: &str = include_str!("../config.default.json");
-const FALLBACK_SERVER_URL: &str = "http://10.20.73.109:8787";
-const FALLBACK_WS_URL: &str = "ws://10.20.73.109:8787/ws";
+const FALLBACK_SERVER_URL: &str = "http://127.0.0.1:8787";
+const FALLBACK_WS_URL: &str = "ws://127.0.0.1:8787/ws";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]

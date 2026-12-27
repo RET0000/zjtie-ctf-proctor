@@ -11,16 +11,15 @@ const VALID_INTERVALS: &[u64] = &[5, 10, 15, 30, 60];
 const DEFAULT_NOTICE: &str = "请阅读比赛监考须知。本场为 CTF 竞赛，允许自由切换解题工具与终端，但严禁使用任何 AI / Agent 工具、本地大模型或防截屏隐身窗口。";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct PolicyFeatures {
-    #[serde(rename = "collectDevice")]
     pub collect_device: bool,
-    #[serde(rename = "vmCheck")]
     pub vm_check: bool,
     #[serde(rename = "blockSuspectedVM", default = "default_true")]
     pub block_suspected_vm: bool,
-    #[serde(rename = "aiDetect", default = "default_true")]
+    #[serde(default = "default_true")]
     pub ai_detect: bool,
-    #[serde(rename = "screenSwitchDetect", default)]
+    #[serde(default)]
     pub screen_switch_detect: bool,
 }
 
@@ -37,18 +36,13 @@ fn default_rules_version() -> u64 {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
 pub struct CustomDetectionRules {
-    #[serde(default)]
     pub domains: Vec<String>,
-    #[serde(default)]
     pub processes: Vec<String>,
-    #[serde(default)]
     pub cmdlines: Vec<String>,
-    #[serde(rename = "apiPaths", default)]
     pub api_paths: Vec<String>,
-    #[serde(rename = "windowKeywords", default)]
     pub window_keywords: Vec<String>,
-    #[serde(rename = "remotePorts", default)]
     pub remote_ports: Vec<u16>,
 }
 
@@ -65,34 +59,27 @@ impl Default for PolicyFeatures {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct FullPolicy {
     pub enabled: bool,
-    #[serde(rename = "examUrl")]
     pub exam_url: String,
-    #[serde(rename = "allowedOrigins")]
     pub allowed_origins: Vec<String>,
-    #[serde(rename = "screenshotIntervalSeconds")]
     pub screenshot_interval_seconds: u64,
-    #[serde(rename = "examNotice")]
     pub exam_notice: String,
     pub features: PolicyFeatures,
-    #[serde(rename = "switchInterval")]
     pub switch_interval: u64,
-    #[serde(rename = "switchCount")]
     pub switch_count: u64,
-    #[serde(rename = "enrollmentToken")]
     pub enrollment_token: String,
-    #[serde(rename = "allowedUsernames")]
     pub allowed_usernames: Vec<String>,
-    #[serde(rename = "checksumMode", default = "default_checksum_mode")]
+    #[serde(default = "default_checksum_mode")]
     pub checksum_mode: String,
-    #[serde(rename = "autoChecksum", default = "default_true")]
+    #[serde(default = "default_true")]
     pub auto_checksum: bool,
-    #[serde(rename = "allowedClientChecksums", default)]
+    #[serde(default)]
     pub allowed_client_checksums: Vec<String>,
-    #[serde(rename = "rulesVersion", default = "default_rules_version")]
+    #[serde(default = "default_rules_version")]
     pub rules_version: u64,
-    #[serde(rename = "detectionRules", default)]
+    #[serde(default)]
     pub detection_rules: CustomDetectionRules,
 }
 
@@ -119,15 +106,12 @@ impl Default for FullPolicy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct PluginPolicy {
     pub enabled: bool,
-    #[serde(rename = "examUrl")]
     pub exam_url: String,
-    #[serde(rename = "allowedOrigins")]
     pub allowed_origins: Vec<String>,
-    #[serde(rename = "screenshotIntervalSeconds")]
     pub screenshot_interval_seconds: u64,
-    #[serde(rename = "examNotice")]
     pub exam_notice: String,
     pub features: PolicyFeatures,
 }
@@ -142,16 +126,15 @@ fn validate_hostname(hostname: &str, raw: &str) -> Result<(), String> {
         return Err(format!("不支持的域名或地址：{raw}"));
     }
     let clean = hostname.trim_start_matches('[').trim_end_matches(']');
-    if clean != "::1" {
-        if clean
+    if clean != "::1"
+        && (clean
             .chars()
             .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))
             || clean
                 .split('.')
-                .any(|part| part.is_empty() || part.starts_with('-') || part.ends_with('-'))
-        {
-            return Err(format!("不支持的域名：{raw}"));
-        }
+                .any(|part| part.is_empty() || part.starts_with('-') || part.ends_with('-')))
+    {
+        return Err(format!("不支持的域名：{raw}"));
     }
     Ok(())
 }

@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
-const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
+const LOGO_PNG: &[u8] = include_bytes!("../../assets/logo.png");
 
 // A task owns the sender; only the GUI thread updates the visible message.
 struct PendingAction {

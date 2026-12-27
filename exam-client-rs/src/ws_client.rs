@@ -483,20 +483,20 @@ impl<'a> PublisherSessionState<'a> {
         self.last_policy_received_at = Instant::now();
         let is_first_policy = !self.policy_ready;
         self.policy_ready = true;
-        if let Some(interval_val) = parsed_msg.get("interval").and_then(|val| val.as_u64()) {
-            if matches!(interval_val, 5 | 10 | 15 | 30 | 60) {
-                self.interval_secs = interval_val;
-            }
+        if let Some(interval_val) = parsed_msg.get("interval").and_then(|val| val.as_u64())
+            && matches!(interval_val, 5 | 10 | 15 | 30 | 60)
+        {
+            self.interval_secs = interval_val;
         }
-        if let Some(switch_interval_val) = parsed_msg.get("switchInterval").and_then(|val| val.as_u64()) {
-            if (1..=60).contains(&switch_interval_val) {
-                self.switch_interval_secs = switch_interval_val;
-            }
+        if let Some(switch_interval_val) = parsed_msg.get("switchInterval").and_then(|val| val.as_u64())
+            && (1..=60).contains(&switch_interval_val)
+        {
+            self.switch_interval_secs = switch_interval_val;
         }
-        if let Some(switch_count_val) = parsed_msg.get("switchCount").and_then(|val| val.as_u64()) {
-            if (1..=30).contains(&switch_count_val) {
-                self.switch_count = switch_count_val;
-            }
+        if let Some(switch_count_val) = parsed_msg.get("switchCount").and_then(|val| val.as_u64())
+            && (1..=30).contains(&switch_count_val)
+        {
+            self.switch_count = switch_count_val;
         }
         if let Some(rules_ver) = parsed_msg.get("rulesVersion").and_then(|val| val.as_u64())
             && rules_ver != self.monitor.current_rules_version()
@@ -760,17 +760,22 @@ async fn flush_pending_warning_acks(
     true
 }
 
+struct PublisherInputs {
+    burst_rx: mpsc::UnboundedReceiver<BurstTrigger>,
+    warning_ack_rx: mpsc::UnboundedReceiver<String>,
+    stop_rx: watch::Receiver<bool>,
+}
+
 async fn run_connected_session(
     ws_stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
     monitor: &ProctorMonitor,
     remote: RemoteSession,
     shot_buffer: &mut ShotBuffer,
     pending_warning_acks: &mut VecDeque<String>,
-    burst_rx: &mut mpsc::UnboundedReceiver<BurstTrigger>,
-    warning_ack_rx: &mut mpsc::UnboundedReceiver<String>,
-    stop_rx: &mut watch::Receiver<bool>,
+    inputs: &mut PublisherInputs,
     backoff_ms: &mut u64,
 ) {
+    let PublisherInputs { burst_rx, warning_ack_rx, stop_rx } = inputs;
     let (mut ws_sink, mut ws_source) = ws_stream.split();
     let (auth_message, initial_sha) = build_auth_message(monitor, &remote);
     if !send_json_message(&mut ws_sink, &auth_message).await {
@@ -787,15 +792,12 @@ async fn run_connected_session(
         }
         tokio::select! {
             _ = stop_rx.changed() => { let _ = ws_sink.close().await; break; }
-            maybe_burst = burst_rx.recv() => {
-                if let Some(trigger) = maybe_burst { session.enqueue_burst_trigger(trigger); }
-            }
-            maybe_ack = warning_ack_rx.recv() => {
-                if let Some(warning_id) = maybe_ack {
-                    pending_warning_acks.push_back(warning_id);
-                    if !flush_pending_warning_acks(pending_warning_acks, session.ws_authed, &mut ws_sink).await {
-                        break;
-                    }
+            // A closed channel should not keep the loop ready on every poll.
+            Some(trigger) = burst_rx.recv() => session.enqueue_burst_trigger(trigger),
+            Some(warning_id) = warning_ack_rx.recv() => {
+                pending_warning_acks.push_back(warning_id);
+                if !flush_pending_warning_acks(pending_warning_acks, session.ws_authed, &mut ws_sink).await {
+                    break;
                 }
             }
             _ = heartbeat_tick.tick() => { if !session.send_heartbeat(&mut ws_sink).await { break; } }
@@ -829,15 +831,16 @@ async fn wait_reconnect_backoff(backoff_ms: &mut u64, stop_rx: &mut watch::Recei
 
 pub async fn run_publisher_loop(
     monitor: ProctorMonitor,
-    mut burst_rx: mpsc::UnboundedReceiver<BurstTrigger>,
-    mut warning_ack_rx: mpsc::UnboundedReceiver<String>,
-    mut stop_rx: watch::Receiver<bool>,
+    burst_rx: mpsc::UnboundedReceiver<BurstTrigger>,
+    warning_ack_rx: mpsc::UnboundedReceiver<String>,
+    stop_rx: watch::Receiver<bool>,
 ) {
+    let mut inputs = PublisherInputs { burst_rx, warning_ack_rx, stop_rx };
     let mut backoff_ms: u64 = 2000;
     let mut shot_buffer = ShotBuffer::new(String::new());
     let mut pending_warning_acks: VecDeque<String> = VecDeque::new();
     loop {
-        if *stop_rx.borrow() || !monitor.is_running() {
+        if *inputs.stop_rx.borrow() || !monitor.is_running() {
             break;
         }
         let Some(remote) = monitor.get_remote() else { break };
@@ -847,14 +850,14 @@ pub async fn run_publisher_loop(
         shot_buffer.reset_if_session_changed(&remote.id);
         let ws_url = monitor.get_deployment().websocket_url;
         let connect_result = tokio::select! {
-            _ = stop_rx.changed() => break,
+            _ = inputs.stop_rx.changed() => break,
             res = tokio_tungstenite::connect_async(&ws_url) => res,
         };
         match connect_result {
             Ok((ws_stream, _)) => {
                 run_connected_session(
                     ws_stream, &monitor, remote, &mut shot_buffer, &mut pending_warning_acks,
-                    &mut burst_rx, &mut warning_ack_rx, &mut stop_rx, &mut backoff_ms,
+                    &mut inputs, &mut backoff_ms,
                 )
                 .await;
                 monitor.update_telemetry(|telemetry| {
@@ -870,7 +873,7 @@ pub async fn run_publisher_loop(
                 });
             }
         }
-        if *stop_rx.borrow() || !monitor.is_running() || !wait_reconnect_backoff(&mut backoff_ms, &mut stop_rx).await {
+        if *inputs.stop_rx.borrow() || !monitor.is_running() || !wait_reconnect_backoff(&mut backoff_ms, &mut inputs.stop_rx).await {
             break;
         }
     }

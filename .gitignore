@@ -1,31 +1,40 @@
-# Rust build artifacts
+# Rust outputs, installers and local archives
 target/
-**/target/
-
-# Compiled release artifacts & archives
 dist/
 dist-macos/
 dist-win/
 *.exe
+*.pdb
 *.deb
 *.zip
 *.tar.gz
 
-# Runtime server data, SQLite DB, screenshots & generated credentials
+# Local server state, deployment settings and captured records
 data/
-**/data/
+screenshots/
 *.db
-*.db-wal
-*.db-shm
+*.db-*
+*.sqlite
+*.sqlite3
 admin.json
 policy.json
+config.json
+.env
+.env.*
 
-# Node.js / Electron build & dependencies
+# Optional test tooling
 node_modules/
-**/node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+*.log
 
-# OS & editor files
+# Local OS and editor files
 .DS_Store
 Thumbs.db
 *.swp
 *.tmp
+
+# Local session instructions and handoff notes
+/AGENTS.md
+/HANDOFF.md

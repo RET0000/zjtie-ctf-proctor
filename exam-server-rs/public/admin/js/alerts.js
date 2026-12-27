@@ -3,12 +3,16 @@ import {
   adminPrefs,
   apiFetch,
   connectAdminStream,
+  getCurrentProctor,
   isAlertAcked,
+  serialRefresh,
   setAlertAcked,
+  setCurrentProctor,
   updateAdminPrefs,
 } from "./api.js";
 import {
   createElement,
+  icon,
   formatRelativeTime,
   formatTime,
   renderAlertTypeBadge,
@@ -20,10 +24,20 @@ const topbarAlertWrap = document.getElementById("topbar-alert-wrap");
 const topbarAlertBtn = document.getElementById("topbar-alert-btn");
 const topbarAlertBadge = document.getElementById("topbar-alert-badge");
 const topbarAlertPanel = document.getElementById("topbar-alert-panel");
+const topbarProctorWrap = document.getElementById("topbar-proctor-wrap");
+const topbarProctorBtn = document.getElementById("topbar-proctor-btn");
+const topbarProctorLabel = document.getElementById("topbar-proctor-label");
+const topbarOnlineBadge = document.getElementById("topbar-online-badge");
+const topbarProctorPanel = document.getElementById("topbar-proctor-panel");
 const soundToggleBtn = document.getElementById("sound-toggle-btn");
 
 const seenAlertIds = new Set();
 let alertsBaselineReady = false;
+let connection;
+let initializing;
+let refreshGlobalPresence;
+let readAlerts;
+const alertUpdates = new Set(["session_created", "events_updated", "cleanup", "resync"]);
 let sharedAudioCtx = null;
 
 export const globalSync = {
@@ -32,8 +46,10 @@ export const globalSync = {
   closeStream: null,
   pollTimer: null,
   alertDebounce: null,
+  presenceDebounce: null,
   alerts: [],
   sessionsCache: [],
+  onlineProctors: [],
   listeners: new Set(),
 };
 
@@ -88,6 +104,92 @@ export function closeTopbarAlertPanel() {
     return true;
   }
   return false;
+}
+
+export function closeTopbarProctorPanel() {
+  if (topbarProctorPanel && !topbarProctorPanel.hidden) {
+    topbarProctorPanel.hidden = true;
+    return true;
+  }
+  return false;
+}
+
+function renderTopbarProctorPanel() {
+  if (!topbarProctorPanel) return;
+  const current = getCurrentProctor();
+  const list = globalSync.onlineProctors || [];
+  const header = createElement("div", { class: "ai-alerts-header" }, [
+    createElement("div", {}, [
+      createElement("strong", { style: "font-size:14px;color:var(--cyan);", text: `在线监考员（${list.length} 人）` }),
+      current
+        ? createElement("div", {
+            class: "muted",
+            text: `当前登录：${current.displayName} (${current.role === "admin" ? "管理员" : "监考员"})`,
+          })
+        : null,
+    ]),
+    createElement("a", {
+      href: "#/proctors",
+      class: "btn btn-secondary btn-sm",
+      text: "多人监考中心",
+      onclick: () => { topbarProctorPanel.hidden = true; },
+    }),
+  ]);
+  const sessionNameById = new Map((globalSync.sessionsCache || []).map((s) => [s.id, s.username]));
+  const rows = list.length > 0
+    ? list.map((proc) => {
+        const watching = Array.isArray(proc.watchingSessionIds) ? proc.watchingSessionIds : [];
+        const watchText = watching.length > 0
+          ? `看屏中：${watching.map((sid) => sessionNameById.get(sid) || sid.slice(0, 8)).join("、")}`
+          : "巡考总览 / 待命中";
+        return createElement("div", { class: "proctor-pop-item" }, [
+          createElement("div", { class: "proctor-pop-head" }, [
+            createElement("span", { class: "online-dot" }),
+            createElement("strong", { text: proc.displayName }),
+            createElement("span", {
+              class: `badge ${proc.role === "admin" ? "badge-info" : "badge-verified"}`,
+              text: proc.role === "admin" ? "管理员" : "监考员",
+            }),
+            current && current.id === proc.id
+              ? createElement("span", { class: "muted", text: "(本人)" })
+              : null,
+          ]),
+          createElement("div", { class: "muted", style: "font-size:12px;", text: watchText }),
+        ]);
+      })
+    : [createElement("div", { class: "muted", style: "padding:10px 4px;text-align:center;", text: "暂无其他在线监考员" })];
+  topbarProctorPanel.replaceChildren(header, createElement("div", { class: "proctor-pop-list" }, rows));
+}
+
+export function updateTopbarProctorUi() {
+  const current = getCurrentProctor();
+  if (topbarProctorLabel) {
+    topbarProctorLabel.textContent = current ? `${current.displayName}` : "监考员";
+  }
+  if (topbarOnlineBadge) {
+    const count = Math.max(1, (globalSync.onlineProctors || []).length);
+    topbarOnlineBadge.textContent = String(count);
+  }
+  if (topbarProctorPanel && !topbarProctorPanel.hidden) {
+    renderTopbarProctorPanel();
+  }
+}
+
+async function loadPresence(signal) {
+  const data = await apiFetch("/admin/api/me", { signal });
+  if (signal.aborted) return;
+  if (data.proctor) setCurrentProctor(data.proctor);
+  globalSync.onlineProctors = data.onlineProctors || [];
+  updateTopbarProctorUi();
+  notifyGlobalListeners({ type: "presence", proctor: data.proctor, onlineProctors: globalSync.onlineProctors });
+}
+
+function scheduleGlobalPresenceRefresh() {
+  if (globalSync.presenceDebounce) return;
+  globalSync.presenceDebounce = setTimeout(() => {
+    globalSync.presenceDebounce = null;
+    refreshGlobalPresence();
+  }, 260);
 }
 
 function buildAlertRowItem(alertItem, isNew, isAcked, onToggleAck) {
@@ -216,11 +318,15 @@ function pushGlobalAlertToasts(newAlerts) {
   document.title = `【异常预警 +${newAlerts.length}】监考管理后台`;
 }
 
-export async function refreshGlobalAlerts() {
-  if (!globalSync.running) return;
+export function refreshGlobalAlerts() {
+  if (globalSync.running) return readAlerts();
+}
+
+async function loadAlerts(signal) {
+  if (signal.aborted) return;
   try {
-    const data = await apiFetch("/admin/api/alerts");
-    if (!globalSync.running) return;
+    const data = await apiFetch("/admin/api/alerts", { signal });
+    if (signal.aborted) return;
     const alerts = data.alerts || [];
     const newAlerts = [];
     for (const alertItem of alerts) {
@@ -247,6 +353,21 @@ function scheduleGlobalAlertRefresh() {
 
 export function startGlobalSync() {
   if (globalSync.running) return;
+  if (initializing) return initializing;
+  connection = new AbortController();
+  const { signal } = connection;
+  initializing = loadPresence(signal).then(() => {
+    if (signal.aborted) return;
+    refreshGlobalPresence = serialRefresh(() => loadPresence(signal).catch(() => {}));
+    readAlerts = serialRefresh(() => loadAlerts(signal));
+    openStream();
+  }).finally(() => {
+    if (!signal.aborted) initializing = null;
+  });
+  return initializing;
+}
+
+function openStream() {
   globalSync.running = true;
   globalSync.streamState = "connecting";
   globalSync.closeStream = connectAdminStream({
@@ -256,18 +377,52 @@ export function startGlobalSync() {
     },
     onUpdate: (payload) => {
       notifyGlobalListeners({ type: "update", payload });
-      scheduleGlobalAlertRefresh();
+      if (payload?.kind === "proctor_presence" || payload?.kind === "watchers_updated" || payload?.kind === "resync") {
+        scheduleGlobalPresenceRefresh();
+      }
+      if (payload?.kind === "proctor_warning") {
+        const current = getCurrentProctor();
+        if (!current || current.id !== payload.proctorId) {
+          showToast({
+            kind: "warning",
+            title: `${payload.proctorName || "监考员"} 向 ${payload.username || "考生"} 发出违规警告`,
+            message: payload.reason || "",
+            duration: 5000,
+            onClick: payload.sessionId ? () => { location.hash = `#/session/${encodeURIComponent(payload.sessionId)}`; } : null,
+          });
+        }
+      }
+      if (alertUpdates.has(payload?.kind)) scheduleGlobalAlertRefresh();
     },
   });
   refreshGlobalAlerts();
-  globalSync.pollTimer = setInterval(refreshGlobalAlerts, 12000);
+  globalSync.pollTimer = setInterval(() => {
+    refreshGlobalAlerts();
+    refreshGlobalPresence();
+  }, 12000);
 }
 
 export function stopGlobalSync() {
+  connection?.abort();
+  initializing = null;
   globalSync.running = false;
+  globalSync.alerts = [];
+  globalSync.onlineProctors = [];
+  globalSync.sessionsCache = [];
+  seenAlertIds.clear();
+  alertsBaselineReady = false;
+  document.title = BASE_TITLE;
+  document.getElementById("toast-container").replaceChildren();
+  topbarAlertPanel.replaceChildren();
+  topbarProctorPanel.replaceChildren();
+  updateTopbarAlertUi();
   if (globalSync.alertDebounce) {
     clearTimeout(globalSync.alertDebounce);
     globalSync.alertDebounce = null;
+  }
+  if (globalSync.presenceDebounce) {
+    clearTimeout(globalSync.presenceDebounce);
+    globalSync.presenceDebounce = null;
   }
   if (globalSync.pollTimer) {
     clearInterval(globalSync.pollTimer);
@@ -276,10 +431,14 @@ export function stopGlobalSync() {
   try { globalSync.closeStream?.(); } catch {}
   globalSync.closeStream = null;
   topbarAlertPanel.hidden = true;
+  if (topbarProctorPanel) topbarProctorPanel.hidden = true;
 }
 
 function updateSoundButtonUi() {
-  soundToggleBtn.textContent = adminPrefs.soundEnabled ? "提示音：开" : "提示音：关";
+  soundToggleBtn.replaceChildren(icon(adminPrefs.soundEnabled ? "volume" : "mute"));
+  soundToggleBtn.title = adminPrefs.soundEnabled ? "关闭提示音" : "开启提示音";
+  soundToggleBtn.setAttribute("aria-label", soundToggleBtn.title);
+  soundToggleBtn.setAttribute("aria-pressed", String(adminPrefs.soundEnabled));
   soundToggleBtn.classList.toggle("sound-muted", !adminPrefs.soundEnabled);
 }
 
@@ -292,12 +451,25 @@ export function initTopbarGlobalControls() {
   });
   topbarAlertBtn.addEventListener("click", (evt) => {
     evt.stopPropagation();
+    if (topbarProctorPanel) topbarProctorPanel.hidden = true;
     topbarAlertPanel.hidden = !topbarAlertPanel.hidden;
     if (!topbarAlertPanel.hidden) renderTopbarAlertPanel();
+  });
+  topbarProctorBtn?.addEventListener("click", (evt) => {
+    evt.stopPropagation();
+    topbarAlertPanel.hidden = true;
+    topbarProctorPanel.hidden = !topbarProctorPanel.hidden;
+    if (!topbarProctorPanel.hidden) {
+      renderTopbarProctorPanel();
+      refreshGlobalPresence();
+    }
   });
   document.addEventListener("click", (evt) => {
     if (!topbarAlertPanel.hidden && !topbarAlertWrap.contains(evt.target)) {
       topbarAlertPanel.hidden = true;
+    }
+    if (topbarProctorPanel && !topbarProctorPanel.hidden && !topbarProctorWrap?.contains(evt.target)) {
+      topbarProctorPanel.hidden = true;
     }
   });
 }

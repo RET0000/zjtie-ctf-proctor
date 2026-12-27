@@ -1,6 +1,6 @@
 # 浙江经济职业技术学院 · 经院杯监考客户端（纯 Rust 原生 GUI 版）
 
-基于纯 Rust + `eframe/egui` + Windows 原生 Win32 API 重构的轻量级独立监考客户端（无 Electron / 无内置浏览器，配合系统浏览器使用），与 `exam-server-rs` 及原版 `exam-server` 协议完全兼容。
+基于纯 Rust + `eframe/egui` + Windows 原生 Win32 API 重构的轻量级独立监考客户端（无 Electron / 无内置浏览器，配合系统浏览器使用），配套使用 [Rust 服务端](../exam-server-rs/README.md)。
 
 ## 核心特性
 
@@ -28,15 +28,15 @@
 
 ## 配置与命令行参数
 
-与原版完全兼容，按优先级依次覆盖：内置默认配置 → 程序同目录 `config.json` → 环境变量（`EXAM_SERVER_URL` / `EXAM_WS_URL` / `EXAM_ENROLLMENT_TOKEN`）→ 命令行参数：
+从[工程根目录](../README.md)构建。配置按下列顺序覆盖，后者优先。内置默认配置 → 程序同目录 `config.json` → 环境变量（`EXAM_SERVER_URL` / `EXAM_WS_URL` / `EXAM_ENROLLMENT_TOKEN`）→ 命令行参数。
 
 ```powershell
-.\target\release\exam-client-rs.exe --server http://10.20.73.109:8787 --ws ws://10.20.73.109:8788
+.\target\release\exam-client-rs.exe --server http://127.0.0.1:8787
 ```
 
 ## 编译与测试
 
 ```powershell
-cargo test
-cargo build --release
+cargo test --locked -p exam-client-rs
+cargo build --release --locked -p exam-client-rs
 ```

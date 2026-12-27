@@ -40,7 +40,9 @@ struct SessionCreationParams {
     integrity_nonce: String,
 }
 
-fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
+pub(crate) type JsonResult = Result<Json<Value>, Response>;
+
+pub(crate) fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
@@ -52,13 +54,13 @@ fn sanitize_string(json_value: Option<&Value>, max_chars: usize) -> String {
     }
 }
 
-fn random_b64url(num_bytes: usize) -> String {
+pub(crate) fn random_b64url(num_bytes: usize) -> String {
     let mut random_bytes = vec![0u8; num_bytes];
     rand::rng().fill_bytes(&mut random_bytes);
     URL_SAFE_NO_PAD.encode(&random_bytes)
 }
 
-fn parse_json_body(bytes: &Bytes) -> Result<Value, Response> {
+pub(crate) fn parse_json_body(bytes: &Bytes) -> Result<Value, Response> {
     if bytes.is_empty() {
         return Ok(json!({}));
     }
@@ -177,17 +179,17 @@ fn evaluate_and_learn_checksum(
         client_sha256, Some(client_platform), None,
         &policy.checksum_mode, policy.auto_checksum, &policy.allowed_client_checksums, &baselines,
     );
-    if policy.checksum_mode != "off" && policy.auto_checksum && checksum_status == "unconfigured" {
-        if let Some(client_hash) = client_sha256 {
-            db.upsert_checksum_baseline(
-                client_platform, client_hash, "auto_baseline", &format!("自动基准 ({username})"), now,
-            );
-            baselines = db.list_checksum_baselines();
-            (checksum_status, baseline_active) = evaluate_checksum_with_baselines(
-                Some(client_hash), Some(client_platform), None,
-                &policy.checksum_mode, policy.auto_checksum, &policy.allowed_client_checksums, &baselines,
-            );
-        }
+    if policy.checksum_mode != "off" && policy.auto_checksum && checksum_status == "unconfigured"
+        && let Some(client_hash) = client_sha256
+    {
+        db.upsert_checksum_baseline(
+            client_platform, client_hash, "auto_baseline", &format!("自动基准 ({username})"), now,
+        );
+        baselines = db.list_checksum_baselines();
+        (checksum_status, baseline_active) = evaluate_checksum_with_baselines(
+            Some(client_hash), Some(client_platform), None,
+            &policy.checksum_mode, policy.auto_checksum, &policy.allowed_client_checksums, &baselines,
+        );
     }
     if policy.checksum_mode == "enforce" && baseline_active && checksum_status != "verified" {
         let error_message = if checksum_status == "missing" {
@@ -331,35 +333,27 @@ async fn create_session(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     bytes: Bytes,
-) -> Response {
+) -> JsonResult {
     let policy = state.policy_store.get_all();
-    if let Err(err_resp) = verify_enrollment_token(&headers, &policy.enrollment_token) {
-        return err_resp;
-    }
-    let body = match parse_json_body(&bytes) { Ok(val) => val, Err(resp) => return resp };
-    let username = match validate_session_request(&body, &policy) { Ok(val) => val, Err(resp) => return resp };
+    verify_enrollment_token(&headers, &policy.enrollment_token)?;
+    let body = parse_json_body(&bytes)?;
+    let username = validate_session_request(&body, &policy)?;
     let now = now_ms();
     let client_sha256 = body.get("clientSha256").and_then(|val| val.as_str()).and_then(normalize_sha256);
     let client_platform = parse_client_platform(&body);
-    let (checksum_status, baseline_active) = match evaluate_and_learn_checksum(
+    let (checksum_status, baseline_active) = evaluate_and_learn_checksum(
         &state.db, &policy, &username, client_sha256.as_deref(), &client_platform, now,
-    ) {
-        Ok(outcome) => outcome,
-        Err(err_resp) => return err_resp,
-    };
+    )?;
 
     let (params, session_token) = build_session_creation_params(
         &body, addr, username, client_sha256, client_platform, checksum_status, now,
     );
-    if let Err(err_resp) = insert_new_session(&state.db, &params) {
-        return err_resp;
-    }
+    insert_new_session(&state.db, &params)?;
     finalize_new_session_events(&state, &params, &policy.checksum_mode, baseline_active);
-    Json(json!({
+    Ok(Json(json!({
         "sessionId": params.session_id, "token": session_token, "checksumStatus": checksum_status,
         "integrityNonce": params.integrity_nonce, "serverSha256": state.server_integrity.sha256,
-    }))
-    .into_response()
+    })))
 }
 
 fn authenticate_session_bearer(db: &DbPool, session_id: &str, headers: &HeaderMap) -> Result<(), Response> {
@@ -444,7 +438,7 @@ fn insert_normalized_events(
     let mut acknowledged = Vec::new();
     let mut inserted_count = 0usize;
     let mut has_alert = false;
-    let mut insert_stmt = transaction.prepare(
+    let mut insert_stmt = transaction.prepare_cached(
         "INSERT OR IGNORE INTO events (
             id, session_id, local_session_id, at, type, name, level, detail, url, tab_id, received_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -453,11 +447,11 @@ fn insert_normalized_events(
         let Some(event) = normalize_uploaded_event(raw_event, received_at) else {
             continue;
         };
-        acknowledged.push(event.id.clone());
         let changes = insert_stmt.execute(rusqlite::params![
             event.id, session_id, event.local_session_id, event.occurred_at, event.event_type,
             event.name, event.level, event.detail, event.url, event.tab_id, received_at,
         ])?;
+        acknowledged.push(event.id);
         if changes > 0 {
             inserted_count += 1;
             has_alert |= event.is_alert;
@@ -492,22 +486,17 @@ async fn upload_events(
     Path(session_id): Path<String>,
     headers: HeaderMap,
     bytes: Bytes,
-) -> Response {
-    if let Err(err_resp) = authenticate_session_bearer(&state.db, &session_id, &headers) {
-        return err_resp;
-    }
-    let body = match parse_json_body(&bytes) {
-        Ok(parsed) => parsed,
-        Err(err_resp) => return err_resp,
-    };
-    let raw_events: Vec<Value> = body
+) -> JsonResult {
+    authenticate_session_bearer(&state.db, &session_id, &headers)?;
+    let body = parse_json_body(&bytes)?;
+    let raw_events = body
         .get("events")
         .and_then(|val| val.as_array())
-        .map(|items| items.iter().take(100).cloned().collect())
+        .map(|items| &items[..items.len().min(100)])
         .unwrap_or_default();
 
     let now = now_ms();
-    match persist_event_batch(&state.db, &session_id, &raw_events, now) {
+    match persist_event_batch(&state.db, &session_id, raw_events, now) {
         Ok((acknowledged, inserted_count, has_alert)) => {
             if inserted_count > 0 {
                 let _ = state.admin_events_tx.send(
@@ -520,9 +509,9 @@ async fn upload_events(
                     .to_string(),
                 );
             }
-            Json(json!({ "acknowledged": acknowledged })).into_response()
+            Ok(Json(json!({ "acknowledged": acknowledged })))
         }
-        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("保存事件失败：{err}")),
+        Err(err) => Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("保存事件失败：{err}"))),
     }
 }
 
@@ -530,10 +519,8 @@ async fn end_session(
     State(state): State<ApiState>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
-) -> Response {
-    if let Err(err_resp) = authenticate_session_bearer(&state.db, &session_id, &headers) {
-        return err_resp;
-    }
+) -> JsonResult {
+    authenticate_session_bearer(&state.db, &session_id, &headers)?;
     let ended_at = now_ms();
     let _ = state.db.with_conn(|conn| {
         conn.execute(
@@ -544,7 +531,7 @@ async fn end_session(
     let _ = state.admin_events_tx.send(
         json!({ "kind": "session_ended", "sessionId": session_id, "at": ended_at }).to_string(),
     );
-    Json(json!({ "ok": true })).into_response()
+    Ok(Json(json!({ "ok": true })))
 }
 
 pub fn create_api_router(state: ApiState) -> Router {

@@ -1,25 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# build-linux.sh sources this file after testing and building both members.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  source "$(dirname "$0")/scripts/build-common.sh"
+  check_output "$ROOT_DIR/dist/debian"
+  build_rust "" -p exam-server-rs
+fi
 DIST_DEB="$ROOT_DIR/dist/debian"
-VERSION="1.5.0"
+VERSION="$(package_version exam-server-rs)"
 ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
-PKG_DIR="$DIST_DEB/pkg-root"
 DEB_FILE="$DIST_DEB/exam-server-rs_${VERSION}_${ARCH}.deb"
 
-echo "=== 1. Running exam-server-rs clippy, tests & Debian release build ==="
-cargo clippy --all-targets --manifest-path "$ROOT_DIR/exam-server-rs/Cargo.toml"
-cargo test --manifest-path "$ROOT_DIR/exam-server-rs/Cargo.toml"
-cargo build --release --manifest-path "$ROOT_DIR/exam-server-rs/Cargo.toml"
-
-echo "=== 2. Packaging Debian server binary & .deb into $DIST_DEB ==="
-rm -rf "$DIST_DEB"
 mkdir -p "$DIST_DEB"
-cp "$ROOT_DIR/exam-server-rs/target/release/exam-server-rs" "$DIST_DEB/exam-server-rs"
+cp "$RELEASE_DIR/exam-server-rs" "$DIST_DEB/exam-server-rs"
 chmod 755 "$DIST_DEB/exam-server-rs"
 
 if command -v dpkg-deb >/dev/null 2>&1; then
+  PKG_DIR="$(mktemp -d "$DIST_DEB/.pkg-XXXXXXXX")"
+  trap 'rm -rf -- "$PKG_DIR"' EXIT
+  chmod 755 "$PKG_DIR"
   mkdir -p "$PKG_DIR/DEBIAN" "$PKG_DIR/usr/local/bin" "$PKG_DIR/etc/systemd/system" "$PKG_DIR/var/lib/exam-server-rs"
   cp "$DIST_DEB/exam-server-rs" "$PKG_DIR/usr/local/bin/exam-server-rs"
   chmod 755 "$PKG_DIR/usr/local/bin/exam-server-rs"
@@ -55,7 +54,8 @@ WantedBy=multi-user.target
 UNIT
 
   dpkg-deb --build --root-owner-group "$PKG_DIR" "$DEB_FILE"
-  rm -rf "$PKG_DIR"
+  rm -rf -- "$PKG_DIR"
+  trap - EXIT
 fi
 
 (

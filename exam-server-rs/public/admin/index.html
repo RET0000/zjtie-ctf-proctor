@@ -14,16 +14,26 @@
           <img src="./logo.png" alt="校徽" class="brand-logo" />
           <div class="brand-text">
             <span class="brand-title">浙江经济职业技术学院</span>
-            <span class="brand-sub">经院杯实时监考管理后台</span>
+            <span class="brand-sub">经院杯 · 监考管理系统</span>
           </div>
         </a>
-        <nav class="topbar-nav">
-          <a href="#/sessions" id="nav-sessions">监考会话</a>
-          <a href="#/settings" id="nav-settings">比赛策略</a>
-          <a href="#/maintenance" id="nav-maintenance">清理与校验</a>
+        <nav class="topbar-nav" aria-label="主导航">
+          <a href="#/sessions" id="nav-sessions" data-icon="grid">监考会话</a>
+          <a href="#/proctors" id="nav-proctors" data-icon="users">多人监考</a>
+          <a href="#/settings" id="nav-settings" data-icon="settings">比赛策略</a>
+          <a href="#/maintenance" id="nav-maintenance" data-icon="shield">清理与校验</a>
+        </nav>
+        <div class="topbar-tools">
+          <div id="topbar-proctor-wrap" class="topbar-alert-wrap">
+            <button id="topbar-proctor-btn" data-icon="user" type="button" class="btn btn-ghost topbar-icon-btn" title="查看在线监考员">
+              <span id="topbar-proctor-label">监考员</span>
+              <span id="topbar-online-badge" class="topbar-online-badge">1</span>
+            </button>
+            <div id="topbar-proctor-panel" class="topbar-alert-panel topbar-proctor-panel" hidden></div>
+          </div>
           <div id="topbar-alert-wrap" class="topbar-alert-wrap">
-            <button id="topbar-alert-btn" type="button" class="btn btn-ghost topbar-icon-btn" title="查看实时预警">
-              <span>预警</span>
+            <button id="topbar-alert-btn" data-icon="bell" type="button" class="btn btn-ghost topbar-icon-btn" title="查看实时预警" aria-label="查看实时预警">
+              <span class="tool-text">预警</span>
               <span id="topbar-alert-badge" class="topbar-alert-badge" hidden>0</span>
             </button>
             <div id="topbar-alert-panel" class="topbar-alert-panel" hidden></div>
@@ -31,11 +41,48 @@
           <button id="sound-toggle-btn" type="button" class="btn btn-ghost topbar-icon-btn" title="切换告警提示音">
             提示音：开
           </button>
-          <button id="logout-btn" type="button" class="btn btn-ghost">退出登录</button>
-        </nav>
+          <button id="logout-btn" data-icon="logout" type="button" class="btn btn-ghost topbar-icon-btn" title="退出登录" aria-label="退出登录"><span class="tool-text">退出</span></button>
+        </div>
       </div>
     </header>
     <main id="app" class="container"></main>
+    <template id="login-brand">
+      <section class="login-brand">
+        <div class="login-school">
+          <img src="./logo.png" alt="" class="brand-logo" />
+          浙江经济职业技术学院
+        </div>
+        <div class="login-title">经院杯<span>实时监考系统</span></div>
+        <svg viewBox="0 0 440 300" fill="none" aria-hidden="true" class="login-art">
+          <defs>
+            <linearGradient id="glass" x1="0" y1="0" x2=".8" y2="1">
+              <stop stop-color="#9de9ff" stop-opacity=".75"/>
+              <stop offset=".52" stop-color="#7396ff" stop-opacity=".5"/>
+              <stop offset="1" stop-color="#5763fd" stop-opacity=".2"/>
+            </linearGradient>
+            <linearGradient id="edge">
+              <stop stop-color="#8592ff"/><stop offset=".48" stop-color="#a4f5ff"/><stop offset="1" stop-color="#929aff"/>
+            </linearGradient>
+            <pattern id="dots" width="12" height="12" patternUnits="userSpaceOnUse">
+              <circle cx="1" cy="1" r=".8" fill="white" opacity=".55"/>
+            </pattern>
+            <path id="plate" d="M85 145Q74 139 85 133L207 72Q220 66 233 72L355 133Q366 139 355 145L233 206Q220 212 207 206Z"/>
+          </defs>
+          <g stroke="#97ceff" stroke-opacity=".35" stroke-width="1">
+            <path d="M-10 132 220 247 450 132M-10 92 220 207 450 92M-10 170 220 285 450 170M0 206 220 96 440 206M0 166 220 56 440 166M0 246 220 136 440 246"/>
+            <path d="M80 50V220M360 50V220M220 60V286" stroke-dasharray="3 6"/>
+          </g>
+          <use href="#plate" y="55" fill="#172a94" stroke="url(#edge)" opacity=".75"/>
+          <use href="#plate" y="30" fill="url(#glass)" stroke="url(#edge)"/>
+          <use href="#plate" fill="url(#glass)" stroke="url(#edge)" stroke-width="2"/>
+          <use href="#plate" fill="url(#dots)"/>
+          <path d="M167 134V49L220 26 273 49V134L220 163Z" fill="#2043b0" opacity=".43"/>
+          <path d="M220 20 274 43V84Q274 128 220 154 166 128 166 84V43Z" fill="url(#glass)" stroke="#d1f8ff" stroke-width="2"/>
+          <path d="M198 83 214 99 243 66" stroke="white" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+          <g fill="#beffff"><circle cx="80" cy="92" r="3"/><circle cx="360" cy="120" r="3"/><circle cx="220" cy="264" r="3"/><circle cx="40" cy="195" r="2"/><circle cx="398" cy="195" r="2"/></g>
+        </svg>
+      </section>
+    </template>
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
     <div id="modal-root" class="modal-root" hidden></div>
     <div id="lightbox" class="lightbox" hidden>

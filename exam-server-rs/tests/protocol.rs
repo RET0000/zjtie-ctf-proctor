@@ -170,14 +170,15 @@ fn test_netaddr_priority_and_virtual_exclusion() {
 
 #[test]
 fn test_plugin_builder_patches_config_and_manifest() {
-    let template_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("exam-server")
-        .join("plugin-template");
-    if !template_dir.exists() {
-        return;
-    }
-    let built = build_plugin_files(&template_dir, "10.20.73.109", 8787, 8788, "tok-123").unwrap();
+    // No external Chrome extension checkout is needed to exercise packaging.
+    let template = tempdir().unwrap();
+    std::fs::write(
+        template.path().join("manifest.json"),
+        br#"{"manifest_version":3,"name":"fixture","host_permissions":["https://example.invalid/*"]}"#,
+    ).unwrap();
+    std::fs::create_dir(template.path().join("assets")).unwrap();
+    std::fs::write(template.path().join("assets/test.bin"), [0, 255]).unwrap();
+    let built = build_plugin_files(template.path(), "10.20.73.109", 8787, 8788, "tok-123").unwrap();
     assert_eq!(built.server_url, "http://10.20.73.109:8787");
     assert_eq!(built.websocket_url, "ws://10.20.73.109:8788");
 
@@ -191,8 +192,15 @@ fn test_plugin_builder_patches_config_and_manifest() {
     assert_eq!(manifest["host_permissions"][0], "http://10.20.73.109:8787/*");
 
     let zip = plugin_zip_buffer(&built.files).unwrap();
-    assert!(zip.len() > 100);
-    assert_eq!(&zip[0..2], b"PK");
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).unwrap();
+    assert_eq!(archive.len(), 3);
+    for (name, expected) in &built.files {
+        let mut file = archive.by_name(name).unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes).unwrap();
+        assert_eq!(&bytes, expected, "{name}");
+    }
+    assert_eq!(built.files["assets/test.bin"], [0, 255]);
 }
 
 async fn verify_policy_endpoint(harness: &TestHarness) {
@@ -739,7 +747,7 @@ async fn auth_publisher_ws(ws_url: &str, session_id: &str, token: &str) -> TestW
     ws
 }
 
-async fn send_shot_and_expect_ack(ws: &mut TestWsStream, seq: i64, jpeg: &[u8]) {
+async fn send_shot(ws: &mut TestWsStream, seq: i64, jpeg: &[u8]) {
     ws_send_json(
         ws,
         json!({
@@ -749,6 +757,10 @@ async fn send_shot_and_expect_ack(ws: &mut TestWsStream, seq: i64, jpeg: &[u8]) 
     )
     .await;
     ws.send(Message::Binary(jpeg.to_vec().into())).await.unwrap();
+}
+
+async fn send_shot_and_expect_ack(ws: &mut TestWsStream, seq: i64, jpeg: &[u8]) {
+    send_shot(ws, seq, jpeg).await;
     assert_eq!(ws_next_json(ws).await, json!({ "type": "screenshot_ack", "seq": seq }));
 }
 
@@ -1031,6 +1043,52 @@ async fn connect_viewer_with_caps(
 }
 
 #[tokio::test]
+async fn binary_previews_pass_blocked_archive_without_early_ack() {
+    let h = TestHarness::start_with_ws_port("fixture-only", pick_unused_local_port()).await;
+    h.admin_login().await;
+    let db = rusqlite::Connection::open(&h.server.config.db_file).unwrap();
+    let jpeg = sample_jpeg();
+    for (name, url) in [("same", h.same_port_ws_url()), ("compat", h.base_ws.clone())] {
+        let (sid, token) = create_basic_session(&h, name).await;
+        let mut publisher = auth_publisher_ws(&url, &sid, &token).await;
+        let mut viewer = connect_viewer_with_caps(&h, &sid, Some(json!(["binary_live_frame"]))).await;
+        assert_eq!(ws_next_json(&mut publisher).await["type"], "viewer_ready");
+
+        // Hold the only SQLite writer. Stay below the server's 5 s busy timeout.
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            send_shot(&mut publisher, 0, &jpeg).await;
+            for ts in [123, 456] {
+                let frame = build_test_binary_live_frame(-1, ts, &jpeg);
+                publisher.send(Message::Binary(frame.clone().into())).await.unwrap();
+                assert_eq!(ws_next_binary(&mut viewer).await, frame);
+            }
+            ws_send_json(&mut publisher, json!({"type": "heartbeat"})).await;
+            send_shot(&mut publisher, 1, &jpeg).await;
+            // An independent viewer request marks the publisher's ordered reply queue.
+            // Neither the blocked ACK nor the later heartbeat reply may precede it.
+            ws_send_json(&mut viewer, json!({"type": "set_live_quality", "quality": "hd"})).await;
+            assert_eq!(ws_next_json(&mut publisher).await["type"], "set_live_quality");
+        }).await.expect("viewer stalled behind SQLite write lock");
+        db.execute_batch("ROLLBACK").unwrap();
+
+        for seq in [0, 1] {
+            assert_eq!(ws_next_json(&mut publisher).await, json!({"type": "screenshot_ack", "seq": seq}));
+            let file: String = db.query_row("SELECT file FROM screenshots WHERE session_id=?1 AND seq=?2",
+                rusqlite::params![sid, seq], |row| row.get(0)).unwrap();
+            assert_eq!(std::fs::read(h.server.config.screenshots_dir.join(file)).unwrap(), jpeg);
+            if seq == 0 {
+                assert_eq!(ws_next_json(&mut publisher).await["type"], "capture_policy");
+            }
+        }
+        let _ = viewer.close(None).await;
+        let _ = publisher.close(None).await;
+    }
+    drop(db);
+    h.server.close().await;
+}
+
+#[tokio::test]
 async fn test_binary_live_frame_forwarding_and_legacy_viewer_fallback() {
     let harness = TestHarness::start("LiveBinPass1").await;
     harness.admin_login().await;
@@ -1212,17 +1270,6 @@ async fn test_admin_static_assets_and_es_modules() {
         ("/admin/index.html", "text/html"),
         ("/admin/style.css", "text/css"),
         ("/admin/logo.png", "image/png"),
-        ("/admin/app.js", "application/javascript"),
-        ("/admin/js/api.js", "application/javascript"),
-        ("/admin/js/ui.js", "application/javascript"),
-        ("/admin/js/lightbox.js", "application/javascript"),
-        ("/admin/js/alerts.js", "application/javascript"),
-        ("/admin/js/live.js", "application/javascript"),
-        ("/admin/js/views/login.js", "application/javascript"),
-        ("/admin/js/views/sessions.js", "application/javascript"),
-        ("/admin/js/views/detail.js", "application/javascript"),
-        ("/admin/js/views/settings.js", "application/javascript"),
-        ("/admin/js/views/maintenance.js", "application/javascript"),
     ];
     for &(asset_path, expected_ct) in expected_assets {
         let resp = harness.client.get(format!("{}{asset_path}", harness.base_http)).send().await.unwrap();
@@ -1231,5 +1278,503 @@ async fn test_admin_static_assets_and_es_modules() {
         assert!(ct.contains(expected_ct), "unexpected content-type for {asset_path}: {ct}");
         assert!(!resp.bytes().await.unwrap().is_empty(), "empty body for {asset_path}");
     }
+
+    // Follow the dashboard's literal ES imports, including lazy views, independently
+    // of the server route list. Collect every missing path before failing.
+    let imports = regex::Regex::new(
+        r#"(?m)\b(?:from\s+|import\s*(?:\(\s*)?)["']([^"']+\.js)["']"#,
+    ).unwrap();
+    let entry = url::Url::parse(&format!("{}/admin/app.js", harness.base_http)).unwrap();
+    let mut stack = vec![entry.clone()];
+    let mut visited = std::collections::BTreeSet::new();
+    let mut missing = Vec::new();
+    while let Some(url) = stack.pop() {
+        assert_eq!(url.origin(), entry.origin());
+        let path = url.path();
+        assert!(path.starts_with("/admin/"));
+        if !visited.insert(path.to_owned()) {
+            continue;
+        }
+        let resp = harness.client.get(url.clone()).send().await.unwrap();
+        if resp.status() != 200 {
+            missing.push(format!("{path} ({})", resp.status()));
+            continue;
+        }
+        let mime = resp.headers()["content-type"].to_str().unwrap().split(';').next();
+        assert_eq!(mime, Some("application/javascript"), "{path}");
+        let source = resp.text().await.unwrap();
+        assert!(!source.is_empty(), "{path}");
+        assert_eq!(source, std::fs::read_to_string(format!("public{path}")).unwrap(), "{path}");
+        for dep in imports.captures_iter(&source) {
+            stack.push(url.join(&dep[1]).unwrap());
+        }
+    }
     harness.server.close().await;
+    assert!(missing.is_empty(), "unserved modules: {missing:?}");
+    for path in ["/admin/js/views/login.js", "/admin/js/views/sessions.js", "/admin/js/live.js"] {
+        assert!(visited.contains(path), "import traversal missed {path}");
+    }
+}
+
+#[tokio::test]
+async fn test_multi_proctor_collaboration_watchers_and_permissions() {
+    let harness = TestHarness::start("MultiAdmin123").await;
+    harness.admin_login().await;
+
+    // 1. Admin creates two proctor accounts.
+    let create_a = harness
+        .post_json(
+            "/admin/api/proctors",
+            &json!({ "username": "teacher_a", "displayName": "张老师", "password": "passA123", "role": "proctor" }),
+        )
+        .await;
+    assert_eq!(create_a.status(), 200);
+    let proctor_a_id = create_a.json::<Value>().await.unwrap()["proctor"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let create_b = harness
+        .post_json(
+            "/admin/api/proctors",
+            &json!({ "username": "teacher_b", "displayName": "李老师", "password": "passB123", "role": "proctor" }),
+        )
+        .await;
+    assert_eq!(create_b.status(), 200);
+    let proctor_b_id = create_b.json::<Value>().await.unwrap()["proctor"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Both proctors log in with independent cookie jars.
+    let client_a = reqwest::Client::builder().cookie_store(true).no_proxy().build().unwrap();
+    let login_a = client_a
+        .post(format!("{}/admin/api/login", harness.base_http))
+        .json(&json!({ "username": "teacher_a", "password": "passA123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_a.status(), 200);
+    let login_a_json: Value = login_a.json().await.unwrap();
+    assert_eq!(login_a_json["proctor"]["displayName"], "张老师");
+    assert_eq!(login_a_json["proctor"]["role"], "proctor");
+
+    let client_b = reqwest::Client::builder().cookie_store(true).no_proxy().build().unwrap();
+    let login_b = client_b
+        .post(format!("{}/admin/api/login", harness.base_http))
+        .json(&json!({ "username": "teacher_b", "password": "passB123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_b.status(), 200);
+
+    // 3. Non-admin proctor cannot mutate policy or create proctors (403).
+    let forbidden_policy = client_a
+        .put(format!("{}/admin/api/policy", harness.base_http))
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_policy.status(), 403);
+
+    // 4. Create candidate session & test claim / conflict / release.
+    let (session_id, token) = create_basic_session(&harness, "stu_multi_01").await;
+    let mut pub_ws = auth_publisher_ws(&harness.same_port_ws_url(), &session_id, &token).await;
+
+    let claim_a = client_a
+        .post(format!("{}/admin/api/sessions/{session_id}/assign", harness.base_http))
+        .json(&json!({ "action": "claim" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(claim_a.status(), 200);
+
+    // teacher_b cannot steal teacher_a's claimed session.
+    let conflict_b = client_b
+        .post(format!("{}/admin/api/sessions/{session_id}/assign", harness.base_http))
+        .json(&json!({ "action": "claim" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_b.status(), 409);
+
+    // teacher_a cannot delete session (admin only).
+    let del_forbidden = client_a
+        .delete(format!("{}/admin/api/sessions/{session_id}", harness.base_http))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_forbidden.status(), 403);
+
+    // 5. Both admin and teacher_a open live viewers -> both appear in watchers!
+    let admin_ticket_resp = harness
+        .post_json(&format!("/admin/api/sessions/{session_id}/viewer-ticket"), &json!({}))
+        .await;
+    let admin_ticket = admin_ticket_resp.json::<Value>().await.unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let a_ticket_resp = client_a
+        .post(format!("{}/admin/api/sessions/{session_id}/viewer-ticket", harness.base_http))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    let a_ticket = a_ticket_resp.json::<Value>().await.unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (mut v_admin, _) = tokio_tungstenite::connect_async(&harness.same_port_ws_url()).await.unwrap();
+    ws_send_json(&mut v_admin, json!({ "type": "auth", "role": "viewer", "sessionId": session_id, "ticket": admin_ticket })).await;
+    assert_eq!(ws_next_json(&mut v_admin).await["type"], "auth_ok");
+
+    let (mut v_a, _) = tokio_tungstenite::connect_async(&harness.same_port_ws_url()).await.unwrap();
+    ws_send_json(&mut v_a, json!({ "type": "auth", "role": "viewer", "sessionId": session_id, "ticket": a_ticket })).await;
+    assert_eq!(ws_next_json(&mut v_a).await["type"], "auth_ok");
+
+    let detail = harness.get_json(&format!("/admin/api/sessions/{session_id}")).await;
+    assert_eq!(detail["session"]["assignedProctor"]["id"], proctor_a_id);
+    assert_eq!(detail["session"]["assignedProctor"]["name"], "张老师");
+    let watchers = detail["session"]["watchers"].as_array().unwrap();
+    assert_eq!(watchers.len(), 2);
+    assert!(watchers.iter().any(|w| w["displayName"] == "主管理员"));
+    assert!(watchers.iter().any(|w| w["displayName"] == "张老师"));
+
+    // 6. Disabling teacher_a revokes active session immediately.
+    let disable_a = harness
+        .client
+        .put(format!("{}/admin/api/proctors/{proctor_a_id}", harness.base_http))
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disable_a.status(), 200);
+    let revoked = client_a
+        .get(format!("{}/admin/api/me", harness.base_http))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), 401);
+
+    // 7. Deleting teacher_b succeeds.
+    let del_b = harness
+        .client
+        .delete(format!("{}/admin/api/proctors/{proctor_b_id}", harness.base_http))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_b.status(), 200);
+
+    let _ = v_admin.close(None).await;
+    let _ = v_a.close(None).await;
+    let _ = pub_ws.close(None).await;
+    harness.server.close().await;
+}
+
+#[tokio::test]
+async fn test_candidate_process_list_and_one_click_violation_warning() {
+    let harness = TestHarness::start("ProcWarnPass123").await;
+    harness.admin_login().await;
+
+    let (session_id, token) = create_basic_session(&harness, "stu_proc_01").await;
+    let (mut pub_ws, _) = tokio_tungstenite::connect_async(&harness.same_port_ws_url()).await.unwrap();
+    ws_send_json(
+        &mut pub_ws,
+        json!({
+            "type": "auth",
+            "role": "publisher",
+            "sessionId": session_id,
+            "token": token,
+            "capabilities": ["binary_live_frame", "process_list", "violation_warning"],
+        }),
+    )
+    .await;
+    let auth_ok = ws_next_json(&mut pub_ws).await;
+    assert_eq!(auth_ok["type"], "auth_ok");
+    let _policy = ws_next_json(&mut pub_ws).await;
+
+    // 1. Concurrent process list refresh over WS.
+    let refresh_url = format!("{}/admin/api/sessions/{session_id}/processes/refresh", harness.base_http);
+    let admin_client = harness.client.clone();
+    let refresh_task = tokio::spawn(async move {
+        admin_client
+            .post(refresh_url)
+            .json(&json!({ "includeCmdline": true }))
+            .send()
+            .await
+            .unwrap()
+    });
+
+    let req_msg = ws_next_json(&mut pub_ws).await;
+    assert_eq!(req_msg["type"], "list_processes");
+    let req_id = req_msg["requestId"].as_str().unwrap().to_string();
+    ws_send_json(
+        &mut pub_ws,
+        json!({
+            "type": "process_list",
+            "requestId": req_id,
+            "capturedAt": 1_700_000_000_000i64,
+            "totalCount": 2,
+            "processes": [
+                { "pid": 4520, "name": "cursor.exe", "cmdline": "C:\\Program Files\\cursor\\cursor.exe", "risk": "ai", "riskLabel": "Cursor IDE" },
+                { "pid": 1004, "name": "chrome.exe", "cmdline": "chrome.exe --exam", "risk": "none", "riskLabel": "" }
+            ]
+        }),
+    )
+    .await;
+
+    let refresh_resp = refresh_task.await.unwrap();
+    assert_eq!(refresh_resp.status(), 200);
+    let refresh_body: Value = refresh_resp.json().await.unwrap();
+    assert_eq!(refresh_body["ok"], true);
+    assert_eq!(refresh_body["snapshot"]["totalCount"], 2);
+    assert_eq!(refresh_body["snapshot"]["flaggedCount"], 1);
+    assert_eq!(refresh_body["snapshot"]["processes"][0]["name"], "cursor.exe");
+
+    // Cached snapshot is immediately readable via GET.
+    let cached = harness.get_json(&format!("/admin/api/sessions/{session_id}/processes")).await;
+    assert_eq!(cached["online"], true);
+    assert_eq!(cached["snapshot"]["flaggedCount"], 1);
+
+    // 2. One-click violation warning delivered live + candidate ack recorded.
+    let warn_resp = harness
+        .post_json(
+            &format!("/admin/api/sessions/{session_id}/warn"),
+            &json!({ "reason": "请立即关闭 Cursor AI 工具！", "severity": "severe" }),
+        )
+        .await;
+    assert_eq!(warn_resp.status(), 200);
+    let warn_json: Value = warn_resp.json().await.unwrap();
+    assert_eq!(warn_json["ok"], true);
+    assert_eq!(warn_json["delivered"], true);
+    let warning_id = warn_json["warningId"].as_str().unwrap().to_string();
+
+    let client_warn = ws_next_json(&mut pub_ws).await;
+    assert_eq!(client_warn["type"], "violation_warning");
+    assert_eq!(client_warn["warningId"], warning_id);
+    assert_eq!(client_warn["severity"], "severe");
+    assert_eq!(client_warn["proctorName"], "主管理员");
+    assert_eq!(client_warn["reason"], "请立即关闭 Cursor AI 工具！");
+
+    ws_send_json(&mut pub_ws, json!({ "type": "warning_ack", "warningId": warning_id })).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let detail = harness.get_json(&format!("/admin/api/sessions/{session_id}")).await;
+    let events = detail["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["type"] == "proctor_warning" && e["level"] == "warning"));
+    assert!(events.iter().any(|e| e["type"] == "proctor_warning_ack"));
+
+    // 3. Offline queueing: disconnect publisher, send warning -> queued, reconnect -> auto delivered!
+    let _ = pub_ws.close(None).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let offline_proc = harness
+        .post_json(&format!("/admin/api/sessions/{session_id}/processes/refresh"), &json!({}))
+        .await;
+    assert_eq!(offline_proc.status(), 409);
+
+    let queued_warn = harness
+        .post_json(
+            &format!("/admin/api/sessions/{session_id}/warn"),
+            &json!({ "reason": "离线排队测试警告" }),
+        )
+        .await;
+    assert_eq!(queued_warn.status(), 200);
+    let queued_json: Value = queued_warn.json().await.unwrap();
+    assert_eq!(queued_json["delivered"], false);
+    assert_eq!(queued_json["queued"], true);
+
+    let (mut pub_ws2, _) = tokio_tungstenite::connect_async(&harness.same_port_ws_url()).await.unwrap();
+    ws_send_json(
+        &mut pub_ws2,
+        json!({ "type": "auth", "role": "publisher", "sessionId": session_id, "token": token }),
+    )
+    .await;
+    assert_eq!(ws_next_json(&mut pub_ws2).await["type"], "auth_ok");
+    assert_eq!(ws_next_json(&mut pub_ws2).await["type"], "capture_policy");
+    let flushed_warn = ws_next_json(&mut pub_ws2).await;
+    assert_eq!(flushed_warn["type"], "violation_warning");
+    assert_eq!(flushed_warn["reason"], "离线排队测试警告");
+
+    let _ = pub_ws2.close(None).await;
+    harness.server.close().await;
+}
+
+#[tokio::test]
+async fn retried_batches_preserve_ack_limit_counts_and_alert_order() {
+    use std::collections::HashSet;
+    let h = TestHarness::start("fixture-only").await;
+    h.admin_login().await;
+    let (id, token) = create_basic_session(&h, "owner").await;
+    let path = format!("/admin/api/sessions/{id}");
+    // Isolate the batch oracle from any installation-specific startup alerts.
+    h.server.db.with_conn(|db| db.execute("DELETE FROM events WHERE session_id=?1", [&id]).unwrap());
+    let mut seen = HashSet::new();
+    for size in [0, 1, 17, 99, 100, 101, 140] {
+        let events: Vec<_> = (0..size).map(|n| {
+            let k = (size + n * 13) % 137;
+            json!({"id": format!("retry-{k}"), "at": k % 3, "type": "ai_window", "level": "info"})
+        }).collect();
+        let ack: Vec<_> = events.iter().take(100).map(|event| event["id"].clone()).collect();
+        seen.extend(ack.iter().map(|id| id.as_str().unwrap().to_owned()));
+        for _ in 0..2 {
+            let reply = h.post_events(&id, &token, json!(events)).await.json::<Value>().await.unwrap();
+            assert_eq!(reply["acknowledged"], json!(ack));
+            let detail = h.get_json(&path).await;
+            let history = detail["events"].as_array().unwrap();
+            assert_eq!(history.len(), seen.len());
+            assert_eq!(detail["session"]["aiCount"], seen.len());
+            assert!(history.windows(2).all(|w| w[0]["at"].as_i64() <= w[1]["at"].as_i64()));
+            let alerts = h.get_json("/admin/api/alerts").await;
+            let recent: Vec<_> = history.iter().rev().filter(|e| e["type"] == "ai_window")
+                .take(50).map(|e| &e["id"]).collect();
+            let shown: Vec<_> = alerts["alerts"].as_array().unwrap().iter().filter(|e| e["type"] == "ai_window")
+                .map(|e| &e["id"]).collect();
+            assert_eq!(shown, recent);
+        }
+    }
+    h.server.close().await;
+}
+
+#[tokio::test]
+async fn detail_and_overview_agree_with_independent_group_oracle() {
+    use std::collections::HashSet;
+    let h = TestHarness::start("fixture-only").await;
+    h.admin_login().await;
+    // Sparse groups matter: a username may be conflicted even on a row with no installation.
+    let rows = [("A", None), ("A", Some("x")), ("A", Some("y")), ("B", Some("x")),
+        ("B", Some("x")), ("Ｃ", Some("")), ("Ｃ", Some("y")), ("c", Some("z")),
+        ("none", None), ("none", Some("")), ("none", Some("0")), ("none", Some("00")),
+        ("", Some("01")), ("", Some("02")), ("D", Some("01")), ("d", Some("01\0"))];
+    for n in 1..=rows.len() {
+        let (user, device) = rows[n - 1];
+        h.server.db.with_conn(|db| db.execute(
+            "INSERT INTO sessions(id,token_hash,username,installation_id,created_at) VALUES(?1,'stub',?2,?3,1)",
+            rusqlite::params![format!("test{n}"), user, device],
+        ).unwrap());
+        let list = h.get_json("/admin/api/sessions").await;
+        for item in list["sessions"].as_array().unwrap() {
+            let session_id = item["id"].as_str().unwrap();
+            let detail = h.get_json(&format!("/admin/api/sessions/{session_id}")).await;
+            for (key, value) in item.as_object().unwrap() {
+                if !matches!(key.as_str(), "eventCount" | "lastScreenshot") {
+                    assert_eq!(detail["session"].get(key), Some(value), "{session_id}: {key}");
+                }
+            }
+            let idx: usize = session_id.strip_prefix("test").unwrap().parse().unwrap();
+            assert_eq!(item["eventCount"], detail["events"].as_array().unwrap().len());
+            let (name, dev) = rows[idx - 1];
+            let valid = rows[..n].iter().filter(|(_, d)| d.is_some_and(|s| !s.is_empty()));
+            let many_devices = valid.clone().filter(|(u, _)| *u == name).map(|(_, d)| d).collect::<HashSet<_>>().len() > 1;
+            let shared = valid.clone().any(|(u, d)| *d == dev && *u != name);
+            let flagged = item["risks"].as_array().unwrap().iter().any(|r| r["code"] == "cross_device_or_account");
+            assert_eq!(flagged, (!name.is_empty() && many_devices) || shared, "prefix {n}: {session_id}");
+        }
+    }
+    h.server.close().await;
+}
+
+#[tokio::test]
+async fn admin_json_handlers_preserve_error_order_and_status() {
+    let h = TestHarness::start("fixture-only").await;
+    // Requests with malformed JSON should never get as far as applying an edit.
+    let routes = [
+        ("PUT", "policy"), ("PUT", "rules"), ("PUT", "checksums"),
+        ("POST", "checksums/trust"), ("POST", "checksums/baselines/delete"),
+        ("POST", "cleanup"), ("POST", "proctors"), ("PUT", "proctors/missing"),
+        ("POST", "sessions/missing/assign"), ("POST", "sessions/missing/warn"),
+        ("POST", "sessions/missing/processes/refresh"),
+    ];
+    for (logged_in, content_type, expected) in [
+        (false, "text/plain", 401), (false, "application/json", 401),
+        (true, "text/plain", 415), (true, "application/json", 400),
+    ] {
+        if logged_in && content_type == "text/plain" {
+            h.admin_login().await;
+        }
+        for (method, path) in routes {
+            let response = h.client.request(method.parse().unwrap(), format!("{}/admin/api/{path}", h.base_http))
+                .header("content-type", content_type).body("{").send().await.unwrap();
+            assert_eq!(response.status(), expected, "{method} {path}: {content_type}");
+            assert!(response.json::<Value>().await.unwrap()["error"].is_string());
+        }
+    }
+    h.server.close().await;
+}
+
+#[tokio::test]
+async fn conditional_histories_reconstruct_full_detail_across_mutations() {
+    let h = TestHarness::start("fixture-only").await;
+    let path = "/admin/api/sessions/a";
+    let request = |id: &str, version: &str| h.client.get(format!("{}/admin/api/sessions/{id}", h.base_http))
+        .header("X-History-Version", version);
+    assert_eq!(request("a", "initial").send().await.unwrap().status(), 401);
+    h.admin_login().await;
+    let mutate = |sql| h.server.db.with_conn(|db| db.execute_batch(sql).unwrap());
+    mutate("INSERT INTO sessions(id,token_hash,username,created_at) VALUES
+            ('a','stub','a',0), ('b','stub','b',1);");
+    let mut version = String::from("initial");
+    let mut merged = json!({});
+    for (step, (sql, events, shots)) in [
+        ("", true, true),
+        ("UPDATE sessions SET ended_at=2 WHERE id='a'", false, false),
+        ("INSERT INTO events(id,session_id,at,type,level,received_at) VALUES('e','a',0,'info','info',0)", true, false),
+        ("INSERT OR IGNORE INTO events SELECT * FROM events", false, false),
+        ("INSERT INTO screenshots(session_id,seq,file,bytes,received_at) VALUES('a',1,'f',1,1)", false, true),
+        ("BEGIN; DELETE FROM events; DELETE FROM screenshots; ROLLBACK;", false, false),
+        ("UPDATE events SET detail='changed'", true, false),
+        ("INSERT OR REPLACE INTO screenshots(session_id,seq,file,bytes,received_at) VALUES('a',1,'f',2,1)", false, true),
+        ("UPDATE events SET session_id='b'; UPDATE screenshots SET session_id='b'", true, true),
+        ("UPDATE events SET type='ai_window'; UPDATE screenshots SET bytes=5", false, false),
+        ("UPDATE events SET session_id='a'; UPDATE screenshots SET session_id='a'", true, true),
+        ("DELETE FROM screenshots", false, true),
+        ("DELETE FROM events", true, false),
+    ].into_iter().enumerate() {
+        mutate(sql);
+        let response = request("a", &version).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let mut delta = response.json::<Value>().await.unwrap();
+        assert_eq!(delta.get("events").is_some(), events, "step {step}");
+        assert_eq!(delta.get("screenshots").is_some(), shots, "step {step}");
+        version = delta.as_object_mut().unwrap().remove("historyVersion").unwrap().as_str().unwrap().to_owned();
+        merged.as_object_mut().unwrap().extend(delta.as_object().unwrap().clone());
+        assert_eq!(merged, h.get_json(path).await, "step {step}");
+    }
+    // No cross-session reuse. Another SQLite connection bypasses TEMP triggers.
+    let other = request("b", &version).send().await.unwrap().json::<Value>().await.unwrap();
+    assert!(other["events"].is_array() && other["screenshots"].is_array());
+    rusqlite::Connection::open(&h.server.config.db_file).unwrap().execute_batch(
+        "INSERT INTO events(id,session_id,at,type,level,received_at) VALUES('external','a',1,'info','info',1)"
+    ).unwrap();
+    let mut external = request("a", &version).send().await.unwrap().json::<Value>().await.unwrap();
+    external.as_object_mut().unwrap().remove("historyVersion");
+    assert_eq!(external["events"][0]["id"], "external");
+    assert_eq!(external, h.get_json(path).await);
+    mutate("DELETE FROM sessions WHERE id='a'");
+    assert_eq!(request("a", &version).send().await.unwrap().status(), 404);
+    h.server.close().await;
+}
+
+#[test]
+fn live_frames_preserve_every_wire_display_and_reject_incomplete_headers() {
+    for display in i16::MIN..=i16::MAX {
+        let at = if display < 0 { i64::MIN } else { i64::MAX };
+        let jpeg = [0xff, 0xd8, display as u8, 0xd9];
+        let frame = build_test_binary_live_frame(display, at, &jpeg);
+        let expected = (display >= 0).then_some(display);
+        assert_eq!(parse_binary_live_frame(&frame), Some((expected, at, jpeg.as_slice())));
+    }
+    let frame = build_test_binary_live_frame(1, 2, &sample_jpeg());
+    for len in 0..18 {
+        assert!(parse_binary_live_frame(&frame[..len]).is_none());
+    }
+    for index in [0, 1, 2, 3, 16, 17] {
+        for bit in 0..8 {
+            let mut changed = frame.clone();
+            changed[index] ^= 1 << bit;
+            assert!(parse_binary_live_frame(&changed).is_none());
+        }
+    }
 }

@@ -117,11 +117,8 @@ pub struct DisplayRect {
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn finalize_display_rects(displays: &mut [DisplayRect], sort_by_x: bool) {
-    if sort_by_x {
-        displays.sort_by(|left, right| right.is_primary.cmp(&left.is_primary).then(left.x.cmp(&right.x)));
-    } else {
-        displays.sort_by(|left, right| right.is_primary.cmp(&left.is_primary));
-    }
+    // Stable sort preserves enumeration order within each group.
+    displays.sort_by_key(|display| (!display.is_primary, sort_by_x.then_some(display.x)));
     for (display_index, display) in displays.iter_mut().enumerate() {
         display.index = display_index;
         display.label = format!(
@@ -343,7 +340,7 @@ fn build_top_down_bitmap_info(region_width: i32, region_height: i32) -> windows_
 #[cfg(windows)]
 fn convert_bgra_to_rgb(bgra_pixels: &[u8]) -> Vec<u8> {
     let mut rgb_pixels = Vec::with_capacity((bgra_pixels.len() / 4) * 3);
-    for pixel in bgra_pixels.chunks_exact(4) {
+    for pixel in bgra_pixels.as_chunks::<4>().0 {
         rgb_pixels.push(pixel[2]);
         rgb_pixels.push(pixel[1]);
         rgb_pixels.push(pixel[0]);
@@ -739,6 +736,28 @@ pub fn capture_live_frame_jpeg(display_index: Option<usize>, quality: LiveQualit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    fn primary_display_first_with_stable_optional_x_order() {
+        for (sort_by_x, expected) in [(false, [0, 50, -50]), (true, [0, -50, 50])] {
+            let mut displays = [50, 0, -50].map(|x| DisplayRect {
+                index: 99,
+                x,
+                y: 0,
+                width: 100,
+                height: 100,
+                is_primary: x == 0,
+                label: String::new(),
+            });
+            finalize_display_rects(&mut displays, sort_by_x);
+            for (index, display) in displays.iter().enumerate() {
+                assert_eq!(display.index, index);
+                assert_eq!(display.x, expected[index]);
+                assert_eq!(display.label.contains("(主)"), index == 0);
+            }
+        }
+    }
 
     #[test]
     fn test_encode_jpeg_scaled_valid_jpeg() {

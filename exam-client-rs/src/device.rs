@@ -119,16 +119,16 @@ fn state_file_path() -> PathBuf {
 
 pub fn load_or_create_installation_id() -> String {
     let state_path = state_file_path();
-    if let Ok(content) = fs::read_to_string(&state_path) {
-        if let Ok(parsed) = serde_json::from_str::<PersistedState>(&content) {
-            let candidate_id = parsed.installation_id;
-            if (8..=100).contains(&candidate_id.len())
-                && candidate_id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-            {
-                return candidate_id;
-            }
+    if let Ok(content) = fs::read_to_string(&state_path)
+        && let Ok(parsed) = serde_json::from_str::<PersistedState>(&content)
+    {
+        let candidate_id = parsed.installation_id;
+        if (8..=100).contains(&candidate_id.len())
+            && candidate_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            return candidate_id;
         }
     }
     let installation_id = Uuid::new_v4().simple().to_string();

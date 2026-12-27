@@ -1,5 +1,11 @@
 import { isModalOpen } from "./ui.js";
 
+export function shotUrl(sessionId, shot) {
+  // A replacement can reuse a sequence number. Keep unchanged thumbnail URLs stable.
+  const version = shot.receivedAt == null ? "" : `?v=${encodeURIComponent(shot.receivedAt)}`;
+  return `/admin/api/sessions/${encodeURIComponent(sessionId)}/screenshots/${shot.seq}${version}`;
+}
+
 const lightboxEls = {
   root: document.getElementById("lightbox"),
   backdrop: document.querySelector("#lightbox .lightbox-backdrop"),

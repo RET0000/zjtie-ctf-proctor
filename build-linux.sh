@@ -1,26 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+source "$(dirname "$0")/scripts/build-common.sh"
 DIST_DIR="$ROOT_DIR/dist/linux"
+check_output "$DIST_DIR" "$DIST_DIR/config.json"
+check_output "$ROOT_DIR/dist/debian"
+build_rust "" --workspace
 
-echo "=== 1. Running exam-server-rs clippy, tests & Linux release build ==="
-cargo clippy --all-targets --manifest-path "$ROOT_DIR/exam-server-rs/Cargo.toml"
-cargo test --manifest-path "$ROOT_DIR/exam-server-rs/Cargo.toml"
-cargo build --release --manifest-path "$ROOT_DIR/exam-server-rs/Cargo.toml"
-
-echo "=== 2. Running exam-client-rs clippy, tests & Linux release build ==="
-cargo clippy --all-targets --manifest-path "$ROOT_DIR/exam-client-rs/Cargo.toml"
-cargo test --manifest-path "$ROOT_DIR/exam-client-rs/Cargo.toml"
-cargo build --release --manifest-path "$ROOT_DIR/exam-client-rs/Cargo.toml"
-
-echo "=== 3. Packaging Linux artifacts into $DIST_DIR ==="
-rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR"
-cp "$ROOT_DIR/exam-server-rs/target/release/exam-server-rs" "$DIST_DIR/exam-server-rs"
-cp "$ROOT_DIR/exam-client-rs/target/release/exam-client-rs" "$DIST_DIR/exam-client-rs"
-cp "$ROOT_DIR/exam-client-rs/config.default.json" "$DIST_DIR/config.json"
-cp "$ROOT_DIR/exam-client-rs/assets/logo.png" "$DIST_DIR/logo.png"
+cp "$RELEASE_DIR/exam-server-rs" "$DIST_DIR/exam-server-rs"
+cp "$RELEASE_DIR/exam-client-rs" "$DIST_DIR/exam-client-rs"
+cp "$CLIENT_CONFIG" "$DIST_DIR/config.json"
+cp "$ROOT_DIR/assets/logo.png" "$DIST_DIR/logo.png"
 
 cat > "$DIST_DIR/zjtie-exam-client.desktop" <<'DESKTOP'
 [Desktop Entry]
@@ -37,10 +27,8 @@ DESKTOP
   sha256sum exam-server-rs exam-client-rs > SHA256SUMS.txt
 )
 
-if [ -x "$ROOT_DIR/build-debian.sh" ]; then
-  echo "=== 4. Also packaging Debian server (.deb) ==="
-  "$ROOT_DIR/build-debian.sh"
-fi
+# Reuse the exact server binary from the Linux release.
+source "$ROOT_DIR/build-debian.sh"
 
 echo "=== Linux build finished! ==="
 ls -lh "$DIST_DIR"

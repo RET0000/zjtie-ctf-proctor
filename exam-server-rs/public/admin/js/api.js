@@ -36,11 +36,56 @@ function saveStoredJson(key, value) {
 
 export const adminPrefs = { ...DEFAULT_PREFS, ...loadStoredJson(PREFS_STORAGE_KEY, {}) };
 
+export const proctorAuth = {
+  current: null,
+};
+
+export function setCurrentProctor(proctor) {
+  proctorAuth.current = proctor || null;
+}
+
+export function clearCurrentProctor() {
+  proctorAuth.current = null;
+}
+
+export function getCurrentProctor() {
+  return proctorAuth.current;
+}
+
+export function isCurrentAdmin() {
+  return proctorAuth.current?.role === "admin";
+}
+
+// Multiple pushes during a slow request need just one trailing refresh.
+// Start it after the active read so older results can never overwrite newer ones.
+export function serialRefresh(load) {
+  let active = null;
+  let queued = false;
+  return () => {
+    if (active) {
+      queued = true;
+      return active;
+    }
+    // Publish the promise before load can re-enter. Clear it in the same
+    // microtask as the final queue check, not in a later .finally callback.
+    active = Promise.resolve().then(async () => {
+      try {
+        do {
+          queued = false;
+          await load();
+        } while (queued);
+      } finally {
+        active = null;
+      }
+    });
+    return active;
+  };
+}
+
 const storedAckList = loadStoredJson(ACK_ALERTS_STORAGE_KEY, []);
-const ackAlertList = Array.isArray(storedAckList)
-  ? storedAckList.filter((item) => typeof item === "string")
-  : [];
-const ackAlertSet = new Set(ackAlertList);
+const ackAlertSet = new Set(Array.isArray(storedAckList)
+  ? storedAckList.filter(item => typeof item === "string").slice(-MAX_ACK_ALERTS)
+  : []);
 
 export function setUnauthorizedHandler(handler) {
   onUnauthorizedCallback = typeof handler === "function" ? handler : () => {};
@@ -52,11 +97,8 @@ export function updateAdminPrefs(patch) {
 }
 
 function persistAckAlerts() {
-  while (ackAlertList.length > MAX_ACK_ALERTS) {
-    const removed = ackAlertList.shift();
-    ackAlertSet.delete(removed);
-  }
-  saveStoredJson(ACK_ALERTS_STORAGE_KEY, ackAlertList);
+  while (ackAlertSet.size > MAX_ACK_ALERTS) ackAlertSet.delete(ackAlertSet.values().next().value);
+  saveStoredJson(ACK_ALERTS_STORAGE_KEY, [...ackAlertSet]);
 }
 
 export function isAlertAcked(alertId) {
@@ -64,38 +106,37 @@ export function isAlertAcked(alertId) {
 }
 
 export function setAlertAcked(alertId, acked) {
-  if (!alertId) return;
-  if (acked && !ackAlertSet.has(alertId)) {
-    ackAlertSet.add(alertId);
-    ackAlertList.push(alertId);
-    persistAckAlerts();
-  } else if (!acked && ackAlertSet.has(alertId)) {
-    ackAlertSet.delete(alertId);
-    const idx = ackAlertList.indexOf(alertId);
-    if (idx >= 0) ackAlertList.splice(idx, 1);
-    persistAckAlerts();
-  }
+  if (acked) ackManyAlerts([alertId]);
+  else if (ackAlertSet.delete(alertId)) persistAckAlerts();
 }
 
 export function ackManyAlerts(alertIds) {
-  let changed = false;
-  for (const alertId of alertIds) {
-    if (alertId && !ackAlertSet.has(alertId)) {
-      ackAlertSet.add(alertId);
-      ackAlertList.push(alertId);
-      changed = true;
-    }
+  const before = ackAlertSet.size;
+  for (const id of alertIds) if (id) ackAlertSet.add(id);
+  if (ackAlertSet.size !== before) persistAckAlerts();
+}
+
+export function apiJson(path, method, body, signal) {
+  const options = { method, signal };
+  if (body !== undefined) {
+    options.headers = { "Content-Type": "application/json" };
+    options.body = JSON.stringify(body);
   }
-  if (changed) persistAckAlerts();
+  return apiFetch(path, options);
 }
 
 export async function apiFetch(path, options = {}) {
   const response = await fetch(path, { credentials: "same-origin", ...options });
+  options.signal?.throwIfAborted();
   if (response.status === 401 && path !== "/admin/api/login") {
     onUnauthorizedCallback();
     throw new Error("未登录");
   }
-  const data = await response.json().catch(() => ({}));
+  const data = response.status === 204 ? {} : await response.json().catch(() => {
+    if (response.ok) throw new Error("服务端返回的数据格式有误，请重试");
+    return {};
+  });
+  options.signal?.throwIfAborted();
   if (!response.ok) {
     throw new Error(data.error || `请求失败 (${response.status})`);
   }
@@ -114,9 +155,14 @@ export function connectAdminStream({ onUpdate, onStatus }) {
     onStatus?.("fallback");
     return () => {};
   }
-  eventSource.addEventListener("ready", () => onStatus?.("connected"));
-  eventSource.addEventListener("update", (sseEvent) => {
+  let connected = false;
+  eventSource.addEventListener("ready", () => {
+    connected = true;
     onStatus?.("connected");
+  });
+  eventSource.addEventListener("update", (sseEvent) => {
+    if (!connected) onStatus?.("connected");
+    connected = true;
     let payload = {};
     try {
       payload = JSON.parse(sseEvent.data || "{}");
@@ -125,7 +171,10 @@ export function connectAdminStream({ onUpdate, onStatus }) {
     }
     onUpdate?.(payload);
   });
-  eventSource.onerror = () => onStatus?.("reconnecting");
+  eventSource.onerror = () => {
+    connected = false;
+    onStatus?.("reconnecting");
+  };
   return () => {
     try {
       eventSource?.close();

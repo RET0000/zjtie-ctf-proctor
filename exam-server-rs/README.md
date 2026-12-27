@@ -1,6 +1,6 @@
 # 浙江经济职业技术学院 · 经院杯监考服务端与管理后台（Rust 重构版）
 
-使用 Rust（Axum + Tokio + Tokio-Tungstenite + Rusqlite）完全重写的单二进制监考服务端，与原 Node.js 版 `exam-server`、Chrome 监考插件（1.2.34）、Electron 监考客户端以及纯 Rust 监考客户端 `exam-client-rs` **协议 100% 兼容**，并可直接打开原有 SQLite 数据库（`data/proctor.db`）。
+服务端使用 Rust、Axum、Tokio 和 SQLite，管理后台随二进制嵌入。可与同一工作区的 [Rust 客户端](../exam-client-rs/README.md) 配合使用。升级前请先备份旧库和截图，在副本上测试迁移。构建与数据目录约定见[工程说明](../README.md)。
 
 ## 主要改进
 
@@ -12,8 +12,13 @@
 
 ## 启动与环境变量
 
+以下命令从工程根目录执行，仅监听本机。先停止服务再尝试命令行打包。Chrome 扩展模板是可选的外部资源，使用插件打包功能前需设置 `PLUGIN_TEMPLATE_DIR` 或提供 `plugin-template/`。普通客户端和管理后台不需要模板。
+
 ```powershell
-# 直接运行编译好的单文件可执行程序
+cargo build --locked --release -p exam-server-rs
+$env:HOST = "127.0.0.1"
+$env:PUBLIC_HOST = "127.0.0.1"
+$env:DATA_DIR = Join-Path $env:LOCALAPPDATA "ExamProctor\server"
 .\target\release\exam-server-rs.exe
 
 # 生成匹配 Chrome 插件包（可选指定 IP）
@@ -21,12 +26,12 @@
 .\target\release\exam-server-rs.exe --build-plugin --host 10.20.73.109
 ```
 
-支持的环境变量与原版完全一致：
+服务端读取以下环境变量。
 
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
 | `HTTP_PORT` | `8787` | HTTP API 与管理后台端口 |
-| `WS_PORT` | `8788` | WebSocket 截图与实时推流端口 |
+| `WS_PORT` | `8788` | 旧客户端的兼容端口，设为 0 可关闭。新客户端使用 HTTP 端口下的 `/ws` |
 | `HOST` | `0.0.0.0` | 监听地址 |
 | `PUBLIC_HOST` | 空 | 手动指定对外访问 IP（默认按有线 > 无线 > 其他自动识别物理网卡） |
 | `DATA_DIR` | `./data` | 数据库、策略、密码与截图保存目录 |
@@ -36,6 +41,14 @@
 ## 编译与测试
 
 ```powershell
-cargo test
-cargo build --release
+cargo test --locked -p exam-server-rs
+cargo build --release --locked -p exam-server-rs
 ```
+
+属性测试、Z3 模型、反例、验证边界以及本地复测命令见 [不变量与回归验证](tests/INVARIANTS.md)。
+
+## 会话详情刷新
+
+`GET /admin/api/sessions/{id}` 默认返回完整的 `session`、`events` 和 `screenshots`。管理页面首次请求加上 `X-History-Version: initial`，再将响应的 `historyVersion` 原样用于下一次同会话刷新。每次响应都包含最新的会话信息。缺失的历史字段沿用上一份，返回的数组应整体替换旧内容，空数组表示该类记录已清空。页面切换、丢失本地历史时须重新获取完整数据。旧服务端忽略请求头，页面仍能读取完整响应。
+
+版本标记只存在于当前 SQLite 连接的临时表中。首次打开旧库会新增两个账号和设备的组合索引，保留旧索引。升级前请备份并为建索引预留磁盘空间和启动时间。

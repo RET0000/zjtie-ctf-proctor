@@ -1,17 +1,16 @@
-use crate::auth::{hash_token, timing_safe_equal_str};
+use crate::auth::{hash_proctor_password, hash_token, timing_safe_equal_str, verify_proctor_password};
 use crate::config::now_ms;
-use crate::db::{CleanupCounts, DbPool};
+use crate::db::{AdminSessionInfo, CleanupCounts, DbPool, ProctorRecord};
 use crate::integrity::{
     discover_client_checksums, evaluate_checksum_with_baselines, ChecksumBaseline, ServerIntegrity,
 };
 use crate::netaddr::PublicHost;
 use crate::plugin_builder::{build_plugin_files, plugin_zip_buffer};
 use crate::policy::{FullPolicy, PolicyStore};
-use crate::risk::{
-    build_cross_use_sets, compute_risk_flags, is_ai_event, is_focus_event, is_stealth_event,
-    CrossUseSets, EventStats, RiskFlag, RiskInput, AI_EVENT_TYPES, FOCUS_EVENT_TYPES,
-};
-use crate::ws::WsHub;
+use crate::risk::{compute_risk_flags, cross_use_sets, CrossUseSets, EventStats, RiskFlag, RiskInput};
+use crate::http_api::{JsonResult, json_error, parse_json_body, random_b64url};
+use crate::ws::{WatcherInfo, WsHub};
+use serde::Serialize;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -19,12 +18,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use chrono::{DateTime, Utc};
 use futures_util::stream;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
-use rand::RngCore;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -40,11 +36,51 @@ const SESSION_PRUNE_INTERVAL_MS: i64 = 60 * 1000;
 const LOGIN_WINDOW_MS: i64 = 60 * 1000;
 const MAX_LOGIN_FAILS: usize = 5;
 const COOKIE_NAME: &str = "exam_admin";
+const PRESENCE_STALE_MS: i64 = 90 * 1000;
+const PROCESS_LIST_TIMEOUT_MS: u64 = 8_000;
+const DEFAULT_VIOLATION_REASON: &str = "监考老师发出违规警告：检测到疑似违规操作，请立即停止并规范作答！";
+
+#[derive(Clone, Default)]
+struct OnlineProctorRecord {
+    proctor_id: String,
+    username: String,
+    display_name: String,
+    role: String,
+    sse_connections: usize,
+    connected_at: i64,
+    last_seen_at: i64,
+}
 
 #[derive(Default)]
 struct AdminAuthStore {
     login_failures: HashMap<String, Vec<i64>>,
     last_prune_at: i64,
+    online_proctors: HashMap<String, OnlineProctorRecord>,
+}
+
+impl AdminAuthStore {
+    fn touch(&mut self, proctor: &AdminSessionInfo, now: i64) -> &mut OnlineProctorRecord {
+        let entry = self.online_proctors.entry(proctor.proctor_id.clone())
+            .or_insert_with(|| OnlineProctorRecord {
+                proctor_id: proctor.proctor_id.clone(), connected_at: now, ..Default::default()
+            });
+        entry.username.clone_from(&proctor.username);
+        entry.display_name.clone_from(&proctor.display_name);
+        entry.role.clone_from(&proctor.role);
+        entry.last_seen_at = now;
+        entry
+    }
+}
+
+struct SsePresenceGuard {
+    state: AdminState,
+    proctor_id: String,
+}
+
+impl Drop for SsePresenceGuard {
+    fn drop(&mut self) {
+        self.state.unregister_sse_presence(&self.proctor_id);
+    }
 }
 
 #[derive(Clone)]
@@ -100,7 +136,7 @@ impl AdminState {
         }
     }
 
-    fn cleanup_and_check_cookie(&self, headers: &HeaderMap) -> bool {
+    fn authenticate_request(&self, headers: &HeaderMap) -> Option<AdminSessionInfo> {
         let now = now_ms();
         let should_prune = {
             let mut auth_store = self.auth.lock().expect("admin auth lock poisoned");
@@ -108,6 +144,9 @@ impl AdminState {
                 timestamps.retain(|ts| now - *ts < LOGIN_WINDOW_MS);
                 !timestamps.is_empty()
             });
+            auth_store
+                .online_proctors
+                .retain(|_, rec| rec.sse_connections > 0 || now - rec.last_seen_at < PRESENCE_STALE_MS);
             if now - auth_store.last_prune_at >= SESSION_PRUNE_INTERVAL_MS {
                 auth_store.last_prune_at = now;
                 true
@@ -118,20 +157,138 @@ impl AdminState {
         if should_prune {
             self.db.prune_expired_admin_sessions(now);
         }
-        let Some(token) = extract_cookie(headers, COOKIE_NAME) else {
-            return false;
-        };
-        self.db.has_valid_admin_session(&hash_token(&token), now)
+        let token = extract_cookie(headers, COOKIE_NAME)?;
+        let session = self.db.get_valid_admin_session(&hash_token(&token), now)?;
+        self.touch_proctor_presence(&session, now);
+        Some(session)
     }
 
-    fn require_auth_and_json(&self, headers: &HeaderMap, bytes: &Bytes) -> Result<Value, Response> {
-        if !self.cleanup_and_check_cookie(headers) {
-            return Err(unauthorized_response());
+    fn touch_proctor_presence(&self, proctor: &AdminSessionInfo, now: i64) {
+        self.auth.lock().expect("admin auth lock poisoned").touch(proctor, now);
+    }
+
+    fn register_sse_presence(&self, proctor: &AdminSessionInfo) -> SsePresenceGuard {
+        let now = now_ms();
+        let became_online = {
+            let mut store = self.auth.lock().expect("admin auth lock poisoned");
+            let entry = store.touch(proctor, now);
+            entry.sse_connections += 1;
+            entry.sse_connections == 1
+        };
+        if became_online {
+            self.broadcast_admin_event(json!({
+                "kind": "proctor_presence",
+                "proctorId": proctor.proctor_id,
+                "at": now,
+            }));
         }
-        if !is_json_content_type(headers) {
-            return Err(unsupported_media_response());
+        SsePresenceGuard {
+            state: self.clone(),
+            proctor_id: proctor.proctor_id.clone(),
         }
-        parse_json_body(bytes)
+    }
+
+    fn unregister_sse_presence(&self, proctor_id: &str) {
+        let now = now_ms();
+        let became_offline = {
+            let mut auth_store = self.auth.lock().expect("admin auth lock poisoned");
+            if let Some(entry) = auth_store.online_proctors.get_mut(proctor_id) {
+                entry.sse_connections = entry.sse_connections.saturating_sub(1);
+                entry.last_seen_at = now;
+                if entry.sse_connections == 0 {
+                    auth_store.online_proctors.remove(proctor_id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if became_offline {
+            self.broadcast_admin_event(json!({
+                "kind": "proctor_presence",
+                "proctorId": proctor_id,
+                "at": now,
+            }));
+        }
+    }
+
+    fn remove_online_proctor(&self, proctor_id: &str) {
+        let removed = self
+            .auth
+            .lock()
+            .expect("admin auth lock poisoned")
+            .online_proctors
+            .remove(proctor_id)
+            .is_some();
+        if removed {
+            self.broadcast_admin_event(json!({
+                "kind": "proctor_presence",
+                "proctorId": proctor_id,
+                "at": now_ms(),
+            }));
+        }
+    }
+
+    fn list_online_proctors(&self) -> Vec<Value> {
+        let now = now_ms();
+        let watching_map = self.ws_hub.get_proctor_watching_sessions();
+        let records: Vec<OnlineProctorRecord> = {
+            let mut auth_store = self.auth.lock().expect("admin auth lock poisoned");
+            auth_store
+                .online_proctors
+                .retain(|_, rec| rec.sse_connections > 0 || now - rec.last_seen_at < PRESENCE_STALE_MS);
+            auth_store.online_proctors.values().cloned().collect()
+        };
+        let mut items: Vec<Value> = records
+            .into_iter()
+            .map(|rec| {
+                let watching_sessions = watching_map.get(&rec.proctor_id).cloned().unwrap_or_default();
+                json!({
+                    "id": rec.proctor_id,
+                    "username": rec.username,
+                    "displayName": rec.display_name,
+                    "role": rec.role,
+                    "sseConnections": rec.sse_connections,
+                    "connectedAt": rec.connected_at,
+                    "lastSeenAt": rec.last_seen_at,
+                    "watchingSessionIds": watching_sessions,
+                })
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            let a_role = a.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            let b_role = b.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            (b_role == "admin").cmp(&(a_role == "admin")).then_with(|| {
+                let a_name = a.get("displayName").and_then(|v| v.as_str()).unwrap_or("");
+                let b_name = b.get("displayName").and_then(|v| v.as_str()).unwrap_or("");
+                a_name.cmp(b_name)
+            })
+        });
+        items
+    }
+
+    fn require_auth(&self, headers: &HeaderMap) -> Result<AdminSessionInfo, Response> {
+        self.authenticate_request(headers)
+            .ok_or_else(unauthorized_response)
+    }
+
+    fn require_admin(&self, headers: &HeaderMap) -> Result<AdminSessionInfo, Response> {
+        let proctor = self.require_auth(headers)?;
+        if !proctor.is_admin() {
+            return Err(forbidden_response());
+        }
+        Ok(proctor)
+    }
+
+    fn require_auth_and_json(&self, headers: &HeaderMap, bytes: &Bytes) -> Result<(AdminSessionInfo, Value), Response> {
+        Ok((self.require_auth(headers)?, json_body(headers, bytes)?))
+    }
+
+    fn require_admin_json(&self, headers: &HeaderMap, bytes: &Bytes) -> Result<Value, Response> {
+        self.require_admin(headers)?;
+        json_body(headers, bytes)
     }
 
     fn broadcast_admin_event(&self, payload: Value) {
@@ -139,11 +296,14 @@ impl AdminState {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SessionRow {
     id: String,
     username: String,
     fingerprint: Option<String>,
     installation_id: Option<String>,
+    #[serde(skip)]
     device_json: Option<String>,
     client_ip: Option<String>,
     created_at: i64,
@@ -152,9 +312,18 @@ struct SessionRow {
     client_sha256: Option<String>,
     client_version: Option<String>,
     client_platform: Option<String>,
+    #[serde(skip)]
     checksum_status: Option<String>,
+    #[serde(skip)]
+    assigned_proctor_id: Option<String>,
+    #[serde(skip)]
+    assigned_proctor_name: Option<String>,
+    #[serde(skip)]
+    assigned_at: Option<i64>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct LatestShot {
     seq: i64,
     captured_at: Option<i64>,
@@ -162,10 +331,13 @@ struct LatestShot {
     bytes: i64,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct EventRow {
     id: String,
     local_session_id: Option<String>,
     at: i64,
+    #[serde(rename = "type")]
     event_type: String,
     name: Option<String>,
     level: String,
@@ -175,6 +347,8 @@ struct EventRow {
     received_at: i64,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ShotRow {
     seq: i64,
     event_id: Option<String>,
@@ -185,19 +359,39 @@ struct ShotRow {
     received_at: i64,
 }
 
-struct SessionEvaluation<'a> {
-    policy: &'a FullPolicy,
-    cross_use_sets: &'a CrossUseSets,
-    baselines: &'a [ChecksumBaseline],
+struct SessionEvaluation {
+    policy: FullPolicy,
+    cross_use_sets: CrossUseSets,
+    baselines: Vec<ChecksumBaseline>,
     now: i64,
 }
 
-fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
-    (status, Json(json!({ "error": message.into() }))).into_response()
+impl SessionEvaluation {
+    fn new(state: &AdminState, cross_use_sets: CrossUseSets) -> Self {
+        Self {
+            policy: state.policy_store.get_all(),
+            cross_use_sets,
+            baselines: state.db.list_checksum_baselines(),
+            now: now_ms(),
+        }
+    }
+}
+
+fn bad_request(err: impl Into<String>) -> Response {
+    json_error(StatusCode::BAD_REQUEST, err)
+}
+
+fn read_error(err: rusqlite::Error) -> Response {
+    eprintln!("读取会话失败：{err}");
+    json_error(StatusCode::INTERNAL_SERVER_ERROR, "读取会话失败")
 }
 
 fn unauthorized_response() -> Response {
     json_error(StatusCode::UNAUTHORIZED, "未登录或登录已过期")
+}
+
+fn forbidden_response() -> Response {
+    json_error(StatusCode::FORBIDDEN, "当前监考员权限不足，需要管理员权限")
 }
 
 fn unsupported_media_response() -> Response {
@@ -207,13 +401,20 @@ fn unsupported_media_response() -> Response {
 fn extract_cookie(headers: &HeaderMap, target_name: &str) -> Option<String> {
     let raw_cookie = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in raw_cookie.split(';') {
-        if let Some((cookie_name, cookie_value)) = part.split_once('=') {
-            if cookie_name.trim() == target_name {
-                return Some(percent_decode_str(cookie_value.trim()).decode_utf8_lossy().into_owned());
-            }
+        if let Some((cookie_name, cookie_value)) = part.split_once('=')
+            && cookie_name.trim() == target_name
+        {
+            return Some(percent_decode_str(cookie_value.trim()).decode_utf8_lossy().into_owned());
         }
     }
     None
+}
+
+fn json_body(headers: &HeaderMap, bytes: &Bytes) -> Result<Value, Response> {
+    if !is_json_content_type(headers) {
+        return Err(unsupported_media_response());
+    }
+    parse_json_body(bytes)
 }
 
 fn is_json_content_type(headers: &HeaderMap) -> bool {
@@ -221,20 +422,6 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
         .get(header::CONTENT_TYPE)
         .and_then(|val| val.to_str().ok())
         .is_some_and(|content_type| content_type.to_ascii_lowercase().contains("application/json"))
-}
-
-fn parse_json_body(bytes: &Bytes) -> Result<Value, Response> {
-    if bytes.is_empty() {
-        return Ok(json!({}));
-    }
-    serde_json::from_slice::<Value>(bytes)
-        .map_err(|_| json_error(StatusCode::BAD_REQUEST, "JSON 格式无效"))
-}
-
-fn random_b64url(num_bytes: usize) -> String {
-    let mut random_bytes = vec![0u8; num_bytes];
-    rand::rng().fill_bytes(&mut random_bytes);
-    URL_SAFE_NO_PAD.encode(&random_bytes)
 }
 
 fn csv_cell(value: &str) -> String {
@@ -262,77 +449,46 @@ fn map_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         client_version: row.get(10)?,
         client_platform: row.get(11)?,
         checksum_status: row.get(12)?,
+        assigned_proctor_id: row.get(13)?,
+        assigned_proctor_name: row.get(14)?,
+        assigned_at: row.get(15)?,
     })
 }
+
+const SESSION_COLUMNS: &str = "s.id, s.username, s.fingerprint, s.installation_id, s.device_json, s.client_ip,
+    s.created_at, s.ended_at, s.last_event_at, s.client_sha256, s.client_version,
+    s.client_platform, s.checksum_status, s.assigned_proctor_id, s.assigned_proctor_name, s.assigned_at";
 
 fn load_session_row(db: &DbPool, session_id: &str) -> Option<SessionRow> {
-    db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT id, username, fingerprint, installation_id, device_json, client_ip, created_at, ended_at, last_event_at,
-                    client_sha256, client_version, client_platform, checksum_status
-             FROM sessions WHERE id = ?1",
-            [session_id],
-            map_session_row,
-        )
-        .ok()
-    })
+    db.with_conn(|conn| conn.query_row(
+        &format!("SELECT {SESSION_COLUMNS} FROM sessions s WHERE s.id = ?1"),
+        [session_id], map_session_row,
+    ).ok())
 }
 
-fn load_session_events(db: &DbPool, session_id: &str) -> Vec<EventRow> {
-    db.with_conn(|conn| {
-        let mut events = Vec::new();
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT id, local_session_id, at, type, name, level, detail, url, tab_id, received_at
-             FROM events WHERE session_id = ?1 ORDER BY at ASC, rowid ASC",
-        ) else {
-            return events;
-        };
-        let Ok(rows) = stmt.query_map([session_id], |row| {
-            Ok(EventRow {
-                id: row.get(0)?,
-                local_session_id: row.get(1)?,
-                at: row.get(2)?,
-                event_type: row.get(3)?,
-                name: row.get(4)?,
-                level: row.get(5)?,
-                detail: row.get(6)?,
-                url: row.get(7)?,
-                tab_id: row.get(8)?,
-                received_at: row.get(9)?,
-            })
-        }) else {
-            return events;
-        };
-        events.extend(rows.flatten());
-        events
-    })
+fn load_session_events(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<Vec<EventRow>> {
+    conn.prepare_cached(
+        "SELECT id, local_session_id, at, type, name, level, detail, url, tab_id, received_at
+         FROM events WHERE session_id = ?1 ORDER BY at, rowid",
+    )?.query_map([session_id], |row| {
+        Ok(EventRow {
+            id: row.get(0)?, local_session_id: row.get(1)?, at: row.get(2)?,
+            event_type: row.get(3)?, name: row.get(4)?, level: row.get(5)?, detail: row.get(6)?,
+            url: row.get(7)?, tab_id: row.get(8)?, received_at: row.get(9)?,
+        })
+    })?.collect()
 }
 
-fn load_session_screenshots(db: &DbPool, session_id: &str) -> Vec<ShotRow> {
-    db.with_conn(|conn| {
-        let mut screenshots = Vec::new();
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT seq, event_id, burst_index, captured_at, url, bytes, received_at
-             FROM screenshots WHERE session_id = ?1 ORDER BY seq ASC",
-        ) else {
-            return screenshots;
-        };
-        let Ok(rows) = stmt.query_map([session_id], |row| {
-            Ok(ShotRow {
-                seq: row.get(0)?,
-                event_id: row.get(1)?,
-                burst_index: row.get(2)?,
-                captured_at: row.get(3)?,
-                url: row.get(4)?,
-                bytes: row.get(5)?,
-                received_at: row.get(6)?,
-            })
-        }) else {
-            return screenshots;
-        };
-        screenshots.extend(rows.flatten());
-        screenshots
-    })
+fn load_session_screenshots(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<Vec<ShotRow>> {
+    conn.prepare_cached(
+        "SELECT seq, event_id, burst_index, captured_at, url, bytes, received_at
+         FROM screenshots WHERE session_id = ?1 ORDER BY seq",
+    )?.query_map([session_id], |row| {
+        Ok(ShotRow {
+            seq: row.get(0)?, event_id: row.get(1)?, burst_index: row.get(2)?, captured_at: row.get(3)?,
+            url: row.get(4)?, bytes: row.get(5)?, received_at: row.get(6)?,
+        })
+    })?.collect()
 }
 
 fn is_login_rate_limited(state: &AdminState, client_ip: &str, now: i64) -> bool {
@@ -345,7 +501,12 @@ fn is_login_rate_limited(state: &AdminState, client_ip: &str, now: i64) -> bool 
     failures.len() >= MAX_LOGIN_FAILS
 }
 
-fn issue_admin_cookie(state: &AdminState, client_ip: &str, now: i64) -> Result<String, String> {
+fn issue_admin_cookie(
+    state: &AdminState,
+    client_ip: &str,
+    proctor: &AdminSessionInfo,
+    now: i64,
+) -> Result<String, String> {
     let token = random_b64url(32);
     let token_hash = hash_token(&token);
     {
@@ -354,12 +515,70 @@ fn issue_admin_cookie(state: &AdminState, client_ip: &str, now: i64) -> Result<S
         auth_store.last_prune_at = now;
     }
     state.db.prune_expired_admin_sessions(now);
-    state.db.insert_admin_session(&token_hash, now, now + SESSION_TTL_MS)?;
+    state
+        .db
+        .insert_admin_session_for_proctor(&token_hash, now, now + SESSION_TTL_MS, proctor)?;
+    state.touch_proctor_presence(proctor, now);
     let encoded_token = utf8_percent_encode(&token, NON_ALPHANUMERIC).to_string();
     Ok(format!(
         "{COOKIE_NAME}={encoded_token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
         SESSION_TTL_MS / 1000
     ))
+}
+
+fn serialize_session_proctor(proctor: &AdminSessionInfo) -> Value {
+    json!({
+        "id": proctor.proctor_id,
+        "username": proctor.username,
+        "displayName": proctor.display_name,
+        "role": proctor.role,
+    })
+}
+
+fn record_login_failure(state: &AdminState, client_ip: String, now: i64) {
+    state
+        .auth
+        .lock()
+        .expect("admin auth lock poisoned")
+        .login_failures
+        .entry(client_ip)
+        .or_default()
+        .push(now);
+}
+
+fn authenticate_login_credentials(
+    state: &AdminState,
+    username: &str,
+    password: &str,
+    now: i64,
+) -> Result<AdminSessionInfo, (StatusCode, &'static str)> {
+    if username.is_empty() || username.eq_ignore_ascii_case("admin") {
+        if password.is_empty() || !timing_safe_equal_str(password, &state.admin_password) {
+            return Err((StatusCode::UNAUTHORIZED, "管理密码错误"));
+        }
+        return Ok(AdminSessionInfo {
+            proctor_id: "admin".to_string(),
+            username: "admin".to_string(),
+            display_name: "主管理员".to_string(),
+            role: "admin".to_string(),
+        });
+    }
+    let Some(proctor) = state.db.get_proctor_by_username(username) else {
+        return Err((StatusCode::UNAUTHORIZED, "监考员账号或密码错误"));
+    };
+    if !proctor.enabled {
+        return Err((StatusCode::FORBIDDEN, "该监考员账号已被停用"));
+    }
+    if !verify_proctor_password(password, &proctor.password_salt, &proctor.password_hash) {
+        return Err((StatusCode::UNAUTHORIZED, "监考员账号或密码错误"));
+    }
+    state.db.touch_proctor_login(&proctor.id, now);
+    Ok(AdminSessionInfo {
+        proctor_id: proctor.id,
+        username: proctor.username,
+        display_name: proctor.display_name,
+        role: proctor.role,
+    })
 }
 
 async fn login(
@@ -368,10 +587,7 @@ async fn login(
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Response {
-    if !is_json_content_type(&headers) {
-        return unsupported_media_response();
-    }
-    let body = match parse_json_body(&bytes) {
+    let body = match json_body(&headers, &bytes) {
         Ok(parsed) => parsed,
         Err(err_resp) => return err_resp,
     };
@@ -380,23 +596,26 @@ async fn login(
     if is_login_rate_limited(&state, &client_ip, now) {
         return json_error(StatusCode::TOO_MANY_REQUESTS, "登录失败次数过多，请 1 分钟后再试");
     }
+    let username = body
+        .get("username")
+        .and_then(|val| val.as_str())
+        .map(str::trim)
+        .unwrap_or("");
     let password = body.get("password").and_then(|val| val.as_str()).unwrap_or("");
-    if password.is_empty() || !timing_safe_equal_str(password, &state.admin_password) {
-        state
-            .auth
-            .lock()
-            .expect("admin auth lock poisoned")
-            .login_failures
-            .entry(client_ip)
-            .or_default()
-            .push(now);
-        return json_error(StatusCode::UNAUTHORIZED, "管理密码错误");
-    }
-    let cookie = match issue_admin_cookie(&state, &client_ip, now) {
+    let proctor = match authenticate_login_credentials(&state, username, password, now) {
+        Ok(info) => info,
+        Err((status, msg)) => {
+            if status == StatusCode::UNAUTHORIZED {
+                record_login_failure(&state, client_ip, now);
+            }
+            return json_error(status, msg);
+        }
+    };
+    let cookie = match issue_admin_cookie(&state, &client_ip, &proctor, now) {
         Ok(val) => val,
         Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
-    let mut response = Json(json!({ "ok": true })).into_response();
+    let mut response = Json(json!({ "ok": true, "proctor": serialize_session_proctor(&proctor) })).into_response();
     if let Ok(header_value) = HeaderValue::from_str(&cookie) {
         response.headers_mut().insert(header::SET_COOKIE, header_value);
     }
@@ -408,7 +627,11 @@ async fn logout(State(state): State<AdminState>, headers: HeaderMap) -> Response
         return unsupported_media_response();
     }
     if let Some(token) = extract_cookie(&headers, COOKIE_NAME) {
-        state.db.delete_admin_session(&hash_token(&token));
+        let token_hash = hash_token(&token);
+        if let Some(proctor) = state.db.get_valid_admin_session(&token_hash, now_ms()) {
+            state.remove_online_proctor(&proctor.proctor_id);
+        }
+        state.db.delete_admin_session(&token_hash);
     }
     let expired_cookie = format!("{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
     let mut response = Json(json!({ "ok": true })).into_response();
@@ -418,12 +641,19 @@ async fn logout(State(state): State<AdminState>, headers: HeaderMap) -> Response
     response
 }
 
-async fn get_meta(State(state): State<AdminState>, headers: HeaderMap) -> Response {
-    if !state.cleanup_and_check_cookie(&headers) {
-        return unauthorized_response();
-    }
+async fn get_me(State(state): State<AdminState>, headers: HeaderMap) -> JsonResult {
+    let proctor = state.require_auth(&headers)?;
+    Ok(Json(json!({
+        "proctor": serialize_session_proctor(&proctor),
+        "onlineProctors": state.list_online_proctors(),
+    })))
+}
+
+async fn get_meta(State(state): State<AdminState>, headers: HeaderMap) -> JsonResult {
+    let proctor = state.require_auth(&headers)?;
     let http_port = *state.http_port.lock().unwrap();
-    Json(json!({
+    let online_proctors = state.list_online_proctors();
+    Ok(Json(json!({
         "wsPort": state.ws_port,
         "wsPath": "/ws",
         "httpPort": http_port,
@@ -434,135 +664,81 @@ async fn get_meta(State(state): State<AdminState>, headers: HeaderMap) -> Respon
         "serverExeSize": state.server_integrity.exe_size,
         "serverVersion": state.server_integrity.version,
         "serverPlatform": state.server_integrity.platform(),
-    }))
-    .into_response()
+        "currentProctor": serialize_session_proctor(&proctor),
+        "onlineProctorCount": online_proctors.len(),
+    })))
 }
 
-async fn get_policy(State(state): State<AdminState>, headers: HeaderMap) -> Response {
-    if !state.cleanup_and_check_cookie(&headers) {
-        return unauthorized_response();
-    }
-    Json(json!({ "policy": state.policy_store.get_all() })).into_response()
+async fn get_policy(State(state): State<AdminState>, headers: HeaderMap) -> JsonResult {
+    state.require_auth(&headers)?;
+    Ok(Json(json!({ "policy": state.policy_store.get_all() })))
 }
 
-async fn put_policy(State(state): State<AdminState>, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match state.require_auth_and_json(&headers, &bytes) {
-        Ok(parsed) => parsed,
-        Err(err_resp) => return err_resp,
-    };
-    match state.policy_store.update(&body) {
-        Ok(updated) => {
-            state.broadcast_admin_event(json!({ "kind": "policy_updated", "at": now_ms() }));
-            Json(json!({ "policy": updated })).into_response()
-        }
-        Err(err) => json_error(StatusCode::BAD_REQUEST, err),
-    }
+async fn put_policy(State(state): State<AdminState>, headers: HeaderMap, bytes: Bytes) -> JsonResult {
+    let body = state.require_admin_json(&headers, &bytes)?;
+    let updated = state.policy_store.update(&body).map_err(bad_request)?;
+    state.broadcast_admin_event(json!({ "kind": "policy_updated", "at": now_ms() }));
+    Ok(Json(json!({ "policy": updated })))
 }
 
-async fn get_admin_rules(State(state): State<AdminState>, headers: HeaderMap) -> Response {
-    if !state.cleanup_and_check_cookie(&headers) {
-        return unauthorized_response();
-    }
+async fn get_admin_rules(State(state): State<AdminState>, headers: HeaderMap) -> JsonResult {
+    state.require_auth(&headers)?;
     let (version, rules) = state.policy_store.get_rules();
-    Json(json!({ "version": version, "rules": rules })).into_response()
+    Ok(Json(json!({ "version": version, "rules": rules })))
 }
 
-async fn put_admin_rules(State(state): State<AdminState>, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match state.require_auth_and_json(&headers, &bytes) {
-        Ok(parsed) => parsed,
-        Err(err_resp) => return err_resp,
-    };
+async fn put_admin_rules(State(state): State<AdminState>, headers: HeaderMap, bytes: Bytes) -> JsonResult {
+    let body = state.require_admin_json(&headers, &bytes)?;
     let rules_val = body.get("rules").unwrap_or(&body);
-    match state.policy_store.update_rules(rules_val) {
-        Ok((version, rules)) => {
-            state.broadcast_admin_event(json!({ "kind": "policy_updated", "at": now_ms() }));
-            Json(json!({ "version": version, "rules": rules })).into_response()
-        }
-        Err(err) => json_error(StatusCode::BAD_REQUEST, err),
-    }
+    let (version, rules) = state.policy_store.update_rules(rules_val).map_err(bad_request)?;
+    state.broadcast_admin_event(json!({ "kind": "policy_updated", "at": now_ms() }));
+    Ok(Json(json!({ "version": version, "rules": rules })))
 }
 
-fn query_all_sessions(conn: &rusqlite::Connection) -> Vec<SessionRow> {
-    let mut sessions = Vec::new();
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT id, username, fingerprint, installation_id, device_json, client_ip, created_at, ended_at, last_event_at,
-                client_sha256, client_version, client_platform, checksum_status
-         FROM sessions ORDER BY created_at DESC",
-    ) else {
-        return sessions;
-    };
-    if let Ok(rows) = stmt.query_map([], map_session_row) {
-        sessions.extend(rows.flatten());
-    }
-    sessions
+struct SessionOverview {
+    session: SessionRow,
+    stats: EventStats,
+    last_shot: Option<LatestShot>,
 }
 
-fn query_event_stats_map(conn: &rusqlite::Connection) -> HashMap<String, EventStats> {
-    let focus_sql = FOCUS_EVENT_TYPES.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(",");
-    let ai_sql = AI_EVENT_TYPES.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(",");
-    let stats_query = format!(
-        "SELECT session_id, COUNT(*) AS total_count,
-            SUM(CASE WHEN level = 'warning' THEN 1 ELSE 0 END),
-            SUM(CASE WHEN type = 'screen_switch' THEN 1 ELSE 0 END),
-            SUM(CASE WHEN type = 'screen_stop' THEN 1 ELSE 0 END),
-            SUM(CASE WHEN type IN ({focus_sql}) THEN 1 ELSE 0 END),
-            SUM(CASE WHEN type IN ({ai_sql}) THEN 1 ELSE 0 END),
-            SUM(CASE WHEN type = 'stealth_window' THEN 1 ELSE 0 END)
-         FROM events GROUP BY session_id"
-    );
-    let mut stats_map = HashMap::new();
-    let Ok(mut stmt) = conn.prepare(&stats_query) else {
-        return stats_map;
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            EventStats {
-                total_count: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                warning_count: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                switch_count: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                screen_stop_count: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                focus_count: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                ai_count: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
-                stealth_count: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
+fn query_overview(conn: &rusqlite::Connection, id: Option<&str>) -> rusqlite::Result<Vec<SessionOverview>> {
+    // Use an equality seek on detail; an optional `?1 IS NULL OR ...` would scan the archive.
+    let selection = if id.is_some() { "WHERE s.id = ?1" } else { "ORDER BY s.created_at DESC" };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {SESSION_COLUMNS},
+                e.total_count, e.warning_count, e.switch_count, e.screen_stop_count, e.focus_count, e.ai_count, e.stealth_count,
+                shot.seq, shot.captured_at, shot.received_at, shot.bytes
+         FROM sessions s
+         LEFT JOIN session_event_stats e ON e.session_id = s.id
+         LEFT JOIN screenshots shot ON shot.rowid = (
+             SELECT rowid FROM screenshots WHERE session_id = s.id ORDER BY seq DESC LIMIT 1
+         )
+         {selection}"
+    ))?;
+    stmt.query_map(rusqlite::params_from_iter(id), |row| {
+        let stats = match row.get::<_, Option<i64>>(16)? {
+            Some(total_count) => EventStats {
+                total_count,
+                warning_count: row.get(17)?,
+                switch_count: row.get(18)?,
+                screen_stop_count: row.get(19)?,
+                focus_count: row.get(20)?,
+                ai_count: row.get(21)?,
+                stealth_count: row.get(22)?,
             },
-        ))
-    }) else {
-        return stats_map;
-    };
-    for (session_id, stats) in rows.flatten() {
-        stats_map.insert(session_id, stats);
-    }
-    stats_map
-}
-
-fn query_latest_shots_map(conn: &rusqlite::Connection) -> HashMap<String, LatestShot> {
-    let mut latest_shots = HashMap::new();
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT s1.session_id, s1.seq, s1.captured_at, s1.received_at, s1.bytes
-         FROM screenshots s1
-         INNER JOIN (SELECT session_id, MAX(seq) AS max_seq FROM screenshots GROUP BY session_id) s2
-         ON s1.session_id = s2.session_id AND s1.seq = s2.max_seq",
-    ) else {
-        return latest_shots;
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            LatestShot {
-                seq: row.get(1)?,
-                captured_at: row.get(2)?,
-                received_at: row.get(3)?,
-                bytes: row.get(4)?,
-            },
-        ))
-    }) else {
-        return latest_shots;
-    };
-    for (session_id, shot) in rows.flatten() {
-        latest_shots.insert(session_id, shot);
-    }
-    latest_shots
+            None => EventStats::default(),
+        };
+        let last_shot = match row.get::<_, Option<i64>>(23)? {
+            Some(seq) => Some(LatestShot {
+                seq,
+                captured_at: row.get(24)?,
+                received_at: row.get(25)?,
+                bytes: row.get(26)?,
+            }),
+            None => None,
+        };
+        Ok(SessionOverview { session: map_session_row(row)?, stats, last_shot })
+    })?.collect()
 }
 
 fn resolve_session_status(ended_at: Option<i64>, publisher_online: bool) -> &'static str {
@@ -581,7 +757,7 @@ fn evaluate_session_risks(
     stats: EventStats,
     last_shot_at: Option<i64>,
     pub_status: &crate::ws::PublisherStatus,
-    eval: &SessionEvaluation<'_>,
+    eval: &SessionEvaluation,
 ) -> (&'static str, Vec<RiskFlag>) {
     let (checksum_status, baseline_active) = evaluate_checksum_with_baselines(
         session.client_sha256.as_deref(),
@@ -590,7 +766,7 @@ fn evaluate_session_risks(
         &eval.policy.checksum_mode,
         eval.policy.auto_checksum,
         &eval.policy.allowed_client_checksums,
-        eval.baselines,
+        &eval.baselines,
     );
     let risks = compute_risk_flags(RiskInput {
         username: &session.username,
@@ -601,7 +777,7 @@ fn evaluate_session_risks(
         publisher_online: pub_status.online,
         dedup_shot: pub_status.dedup_shot,
         screenshot_interval_seconds: eval.policy.screenshot_interval_seconds,
-        cross_use_sets: eval.cross_use_sets,
+        cross_use_sets: &eval.cross_use_sets,
         checksum_status,
         checksum_whitelist_active: baseline_active,
         now_ms: eval.now,
@@ -609,158 +785,137 @@ fn evaluate_session_risks(
     (checksum_status, risks)
 }
 
-fn format_session_summary(
-    session: SessionRow,
-    stats: EventStats,
-    last_shot: Option<&LatestShot>,
-    ws_hub: &WsHub,
-    eval: &SessionEvaluation<'_>,
-) -> Value {
-    let device = safe_parse_json(session.device_json.as_deref());
-    let pub_status = ws_hub.get_publisher_status(&session.id);
-    let last_shot_at = last_shot.map(|shot| {
-        if shot.received_at > 0 { shot.received_at } else { shot.captured_at.unwrap_or(0) }
-    });
-    let (checksum_status, risks) = evaluate_session_risks(
-        &session, device.as_ref(), stats, last_shot_at, &pub_status, eval,
-    );
-    let status = resolve_session_status(session.ended_at, pub_status.online);
-    let last_shot_json = last_shot.map(|shot| {
-        json!({ "seq": shot.seq, "capturedAt": shot.captured_at, "receivedAt": shot.received_at, "bytes": shot.bytes })
-    });
-    json!({
-        "id": session.id, "username": session.username, "fingerprint": session.fingerprint,
-        "installationId": session.installation_id, "clientIp": session.client_ip,
-        "clientSha256": session.client_sha256, "clientVersion": session.client_version,
-        "clientPlatform": session.client_platform, "checksumStatus": checksum_status,
-        "createdAt": session.created_at, "endedAt": session.ended_at, "lastEventAt": session.last_event_at,
-        "status": status, "online": pub_status.online, "lastHeartbeat": pub_status.last_heartbeat,
-        "warningCount": stats.warning_count, "switchCount": stats.switch_count,
-        "aiCount": stats.ai_count, "stealthCount": stats.stealth_count,
-        "eventCount": stats.total_count, "lastScreenshot": last_shot_json, "risks": risks,
-    })
-}
-
-async fn list_sessions(State(state): State<AdminState>, headers: HeaderMap) -> Response {
-    if !state.cleanup_and_check_cookie(&headers) {
-        return unauthorized_response();
+fn serialize_assigned_proctor(session: &SessionRow) -> Value {
+    match (&session.assigned_proctor_id, &session.assigned_proctor_name) {
+        (Some(id), Some(name)) if !id.is_empty() => json!({
+            "id": id,
+            "name": name,
+            "assignedAt": session.assigned_at,
+        }),
+        _ => Value::Null,
     }
-    let policy = state.policy_store.get_all();
-    let cross_use_sets = build_cross_use_sets(&state.db);
-    let baselines = state.db.list_checksum_baselines();
-    let eval = SessionEvaluation {
-        policy: &policy,
-        cross_use_sets: &cross_use_sets,
-        baselines: &baselines,
-        now: now_ms(),
-    };
-    let (sessions, stats_map, latest_shots) = state.db.with_conn(|conn| {
-        (query_all_sessions(conn), query_event_stats_map(conn), query_latest_shots_map(conn))
-    });
-    let items: Vec<Value> = sessions
-        .into_iter()
-        .map(|session| {
-            let stats = stats_map.get(&session.id).copied().unwrap_or_default();
-            let last_shot = latest_shots.get(&session.id);
-            format_session_summary(session, stats, last_shot, &state.ws_hub, &eval)
-        })
-        .collect();
-    Json(json!({ "sessions": items })).into_response()
 }
 
-fn compute_event_stats(events: &[EventRow]) -> EventStats {
-    let mut stats = EventStats {
-        total_count: events.len() as i64,
-        ..Default::default()
-    };
-    for event in events {
-        if event.level == "warning" { stats.warning_count += 1; }
-        if event.event_type == "screen_switch" { stats.switch_count += 1; }
-        if event.event_type == "screen_stop" { stats.screen_stop_count += 1; }
-        if is_focus_event(&event.event_type) { stats.focus_count += 1; }
-        if is_ai_event(&event.event_type) { stats.ai_count += 1; }
-        if is_stealth_event(&event.event_type) { stats.stealth_count += 1; }
-    }
-    stats
+// Serialize directly to the HTTP response. In particular, don't construct and then
+// clone a tree of JSON maps for every history row on every dashboard refresh.
+#[derive(Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+enum SessionFields {
+    Overview { event_count: i64, last_screenshot: Option<LatestShot> },
+    Detail { device: Option<Value>, supports_process_list: bool, supports_violation_warning: bool },
 }
 
-fn serialize_event_row(event: EventRow) -> Value {
-    json!({
-        "id": event.id, "localSessionId": event.local_session_id, "at": event.at,
-        "type": event.event_type, "name": event.name, "level": event.level,
-        "detail": event.detail, "url": event.url, "tabId": event.tab_id,
-        "receivedAt": event.received_at,
-    })
-}
-
-fn serialize_shot_row(shot: ShotRow) -> Value {
-    json!({
-        "seq": shot.seq, "eventId": shot.event_id, "burstIndex": shot.burst_index,
-        "capturedAt": shot.captured_at, "url": shot.url, "bytes": shot.bytes,
-        "receivedAt": shot.received_at,
-    })
-}
-
-fn build_session_detail_payload(
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionView {
+    #[serde(flatten)]
     session: SessionRow,
-    device: Option<Value>,
-    pub_status: crate::ws::PublisherStatus,
-    stats: EventStats,
-    checksum_status: &str,
+    checksum_status: &'static str,
+    status: &'static str,
+    online: bool,
+    last_heartbeat: Option<i64>,
+    warning_count: i64,
+    switch_count: i64,
+    ai_count: i64,
+    stealth_count: i64,
     risks: Vec<RiskFlag>,
-    events: Vec<EventRow>,
-    screenshots: Vec<ShotRow>,
-) -> Value {
-    let status = resolve_session_status(session.ended_at, pub_status.online);
-    let events_json: Vec<Value> = events.into_iter().map(serialize_event_row).collect();
-    let shots_json: Vec<Value> = screenshots.into_iter().map(serialize_shot_row).collect();
-    json!({
-        "session": {
-            "id": session.id, "username": session.username, "fingerprint": session.fingerprint,
-            "installationId": session.installation_id, "clientIp": session.client_ip,
-            "clientSha256": session.client_sha256, "clientVersion": session.client_version,
-            "clientPlatform": session.client_platform, "checksumStatus": checksum_status,
-            "createdAt": session.created_at, "endedAt": session.ended_at, "lastEventAt": session.last_event_at,
-            "status": status, "online": pub_status.online, "lastHeartbeat": pub_status.last_heartbeat,
-            "device": device, "warningCount": stats.warning_count, "switchCount": stats.switch_count,
-            "aiCount": stats.ai_count, "stealthCount": stats.stealth_count, "risks": risks,
-        },
-        "events": events_json, "screenshots": shots_json,
-    })
+    assigned_proctor: Value,
+    watchers: Vec<WatcherInfo>,
+    #[serde(flatten)]
+    fields: SessionFields,
+}
+
+impl SessionOverview {
+    fn into_view(self, hub: &WsHub, watchers: Vec<WatcherInfo>, eval: &SessionEvaluation, detail: bool) -> SessionView {
+        let Self { session, stats, last_shot } = self;
+        let device = safe_parse_json(session.device_json.as_deref());
+        let publisher = hub.get_publisher_status(&session.id);
+        let last_shot_at = last_shot.as_ref().map(|shot| {
+            if shot.received_at > 0 { shot.received_at } else { shot.captured_at.unwrap_or(0) }
+        });
+        let (checksum_status, risks) = evaluate_session_risks(
+            &session, device.as_ref(), stats, last_shot_at, &publisher, eval,
+        );
+        let fields = if detail {
+            SessionFields::Detail {
+                device, supports_process_list: publisher.supports_process_list,
+                supports_violation_warning: publisher.supports_violation_warning,
+            }
+        } else {
+            SessionFields::Overview { event_count: stats.total_count, last_screenshot: last_shot }
+        };
+        SessionView {
+            status: resolve_session_status(session.ended_at, publisher.online),
+            assigned_proctor: serialize_assigned_proctor(&session),
+            online: publisher.online, last_heartbeat: publisher.last_heartbeat,
+            warning_count: stats.warning_count, switch_count: stats.switch_count,
+            ai_count: stats.ai_count, stealth_count: stats.stealth_count,
+            session, checksum_status, risks, watchers, fields,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SessionList {
+    sessions: Vec<SessionView>,
+}
+
+async fn list_sessions(State(state): State<AdminState>, headers: HeaderMap) -> Result<Json<SessionList>, Response> {
+    state.require_auth(&headers)?;
+    let (rows, conflicts) = state.db.with_conn(|conn| {
+        let tx = conn.transaction()?;
+        let result = (query_overview(&tx, None)?, cross_use_sets(&tx, None)?);
+        tx.commit()?;
+        Ok(result)
+    }).map_err(read_error)?;
+    let eval = SessionEvaluation::new(&state, conflicts);
+    let mut watchers = state.ws_hub.get_all_watchers();
+    let sessions = rows.into_iter().map(|row| {
+        let viewers = watchers.remove(&row.session.id).unwrap_or_default();
+        row.into_view(&state.ws_hub, viewers, &eval, false)
+    }).collect();
+    Ok(Json(SessionList { sessions }))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionDetail {
+    session: SessionView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    events: Option<Vec<EventRow>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    screenshots: Option<Vec<ShotRow>>,
 }
 
 async fn get_session_detail(
-    State(state): State<AdminState>,
-    Path(session_id): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    if !state.cleanup_and_check_cookie(&headers) {
-        return unauthorized_response();
-    }
-    let Some(session) = load_session_row(&state.db, &session_id) else {
-        return json_error(StatusCode::NOT_FOUND, "会话不存在");
-    };
-    let policy = state.policy_store.get_all();
-    let device = safe_parse_json(session.device_json.as_deref());
-    let pub_status = state.ws_hub.get_publisher_status(&session.id);
-    let cross_use_sets = build_cross_use_sets(&state.db);
-    let baselines = state.db.list_checksum_baselines();
-    let events = load_session_events(&state.db, &session.id);
-    let screenshots = load_session_screenshots(&state.db, &session.id);
-    let stats = compute_event_stats(&events);
-    let last_shot_at = screenshots.last().map(|shot| {
-        if shot.received_at > 0 { shot.received_at } else { shot.captured_at.unwrap_or(0) }
-    });
-    let eval = SessionEvaluation {
-        policy: &policy, cross_use_sets: &cross_use_sets, baselines: &baselines, now: now_ms(),
-    };
-    let (checksum_status, risks) = evaluate_session_risks(
-        &session, device.as_ref(), stats, last_shot_at, &pub_status, &eval,
-    );
-    let payload = build_session_detail_payload(
-        session, device, pub_status, stats, checksum_status, risks, events, screenshots,
-    );
-    Json(payload).into_response()
+    State(state): State<AdminState>, Path(id): Path<String>, headers: HeaderMap,
+) -> Result<impl IntoResponse, Response> {
+    state.require_auth(&headers)?;
+    let requested = headers.get("x-history-version").and_then(|h| h.to_str().ok());
+    // Keep counters, risk groups, latest shot and both histories on one SQLite snapshot.
+    let (row, conflicts, history_version, events, screenshots) = state.db.with_conn(|conn| {
+        let tx = conn.transaction()?;
+        let Some(row) = query_overview(&tx, Some(&id))?.pop() else { return Ok(None) };
+        let keys = (row.session.installation_id.as_deref().unwrap_or(""), row.session.username.as_str());
+        let conflicts = cross_use_sets(&tx, Some(keys))?;
+        let (history_version, send_events, send_shots) = if let Some(previous) = requested {
+            let (events, shots) = crate::session_stats::history_versions(&tx, &id)?;
+            let (old_events, old_shots) = previous.split_once(',').unwrap_or_default();
+            (Some(format!("{events},{shots}")), events != old_events, shots != old_shots)
+        } else {
+            (None, true, true)
+        };
+        let events = send_events.then(|| load_session_events(&tx, &id)).transpose()?;
+        let screenshots = send_shots.then(|| load_session_screenshots(&tx, &id)).transpose()?;
+        tx.commit()?;
+        Ok(Some((row, conflicts, history_version, events, screenshots)))
+    }).map_err(read_error)?.ok_or_else(|| json_error(StatusCode::NOT_FOUND, "会话不存在"))?;
+    let eval = SessionEvaluation::new(&state, conflicts);
+    let watchers = state.ws_hub.get_session_watchers(&id);
+    let session = row.into_view(&state.ws_hub, watchers, &eval, true);
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(SessionDetail { session, history_version, events, screenshots })))
 }
 
 fn resolve_safe_screenshot_path(screenshots_dir: &FsPath, rel_file: &str) -> Result<PathBuf, Response> {
@@ -782,8 +937,8 @@ async fn get_screenshot(
     Path((session_id, seq_str)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if !state.cleanup_and_check_cookie(&headers) {
-        return unauthorized_response();
+    if let Err(err_resp) = state.require_auth(&headers) {
+        return err_resp;
     }
     let Some(seq) = seq_str.parse::<i64>().ok().filter(|&val| val >= 0) else {
         return json_error(StatusCode::BAD_REQUEST, "截图序号无效");
@@ -819,18 +974,20 @@ async fn issue_viewer_ticket(
     State(state): State<AdminState>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
-) -> Response {
-    if !state.cleanup_and_check_cookie(&headers) {
-        return unauthorized_response();
-    }
+) -> JsonResult {
+    let proctor = state.require_auth(&headers)?;
     if !is_json_content_type(&headers) {
-        return unsupported_media_response();
+        return Err(unsupported_media_response());
     }
     if load_session_row(&state.db, &session_id).is_none() {
-        return json_error(StatusCode::NOT_FOUND, "会话不存在");
+        return Err(json_error(StatusCode::NOT_FOUND, "会话不存在"));
     }
-    let ticket = state.ws_hub.issue_viewer_ticket(&session_id);
-    Json(json!({ "ticket": ticket })).into_response()
+    let ticket = state.ws_hub.issue_viewer_ticket_for_proctor(
+        &session_id,
+        &proctor.proctor_id,
+        &proctor.display_name,
+    );
+    Ok(Json(json!({ "ticket": ticket })))
 }
 
 fn format_events_csv_content(events: &[EventRow]) -> String {
@@ -861,13 +1018,16 @@ async fn export_events_csv(
     Path(session_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !state.cleanup_and_check_cookie(&headers) {
-        return unauthorized_response();
+    if let Err(err_resp) = state.require_auth(&headers) {
+        return err_resp;
     }
     let Some(session) = load_session_row(&state.db, &session_id) else {
         return json_error(StatusCode::NOT_FOUND, "会话不存在");
     };
-    let events = load_session_events(&state.db, &session.id);
+    let events = match state.db.with_conn(|conn| load_session_events(conn, &session.id)) {
+        Ok(events) => events,
+        Err(err) => return read_error(err),
+    };
     let csv_content = format_events_csv_content(&events);
     let encoded_id = utf8_percent_encode(&session.id, NON_ALPHANUMERIC).to_string();
     let mut response = (StatusCode::OK, csv_content).into_response();
@@ -887,8 +1047,8 @@ fn sanitize_ascii_host(host: &str) -> String {
 }
 
 async fn download_plugin_zip(State(state): State<AdminState>, headers: HeaderMap) -> Response {
-    if !state.cleanup_and_check_cookie(&headers) {
-        return unauthorized_response();
+    if let Err(err_resp) = state.require_auth(&headers) {
+        return err_resp;
     }
     let host = &state.public_host.address;
     let http_port = *state.http_port.lock().unwrap();
@@ -918,57 +1078,62 @@ async fn download_plugin_zip(State(state): State<AdminState>, headers: HeaderMap
     response
 }
 
-async fn list_alerts(State(state): State<AdminState>, headers: HeaderMap) -> Response {
-    if !state.cleanup_and_check_cookie(&headers) {
-        return unauthorized_response();
-    }
-    let alerts: Vec<Value> = state.db.with_conn(|conn| {
-        let mut results = Vec::new();
-        let Ok(mut stmt) = conn.prepare(
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Alert {
+    id: String,
+    session_id: String,
+    username: String,
+    at: i64,
+    #[serde(rename = "type")]
+    event_type: String,
+    name: Option<String>,
+    level: String,
+    detail: Option<String>,
+}
+
+async fn list_alerts(State(state): State<AdminState>, headers: HeaderMap) -> Result<impl IntoResponse, Response> {
+    state.require_auth(&headers)?;
+    #[derive(Serialize)]
+    struct Alerts { alerts: Vec<Alert> }
+    let alerts = state.db.with_conn(|conn| {
+        conn.prepare_cached(
             "SELECT e.id, e.session_id, s.username, e.at, e.type, e.name, e.level, e.detail
              FROM events e JOIN sessions s ON s.id = e.session_id
              WHERE e.type IN ('ai_traffic','ai_window','stealth_window','checksum_mismatch')
              ORDER BY e.at DESC, e.rowid DESC LIMIT 50",
-        ) else {
-            return results;
-        };
-        if let Ok(rows) = stmt.query_map([], |row| {
-            Ok(json!({
-                "id": row.get::<_, String>(0)?, "sessionId": row.get::<_, String>(1)?,
-                "username": row.get::<_, String>(2)?, "at": row.get::<_, i64>(3)?,
-                "type": row.get::<_, String>(4)?, "name": row.get::<_, Option<String>>(5)?,
-                "level": row.get::<_, String>(6)?, "detail": row.get::<_, Option<String>>(7)?,
-            }))
-        }) {
-            results.extend(rows.flatten());
-        }
-        results
-    });
-    Json(json!({ "alerts": alerts })).into_response()
+        )?.query_map([], |row| Ok(Alert {
+            id: row.get(0)?, session_id: row.get(1)?, username: row.get(2)?, at: row.get(3)?,
+            event_type: row.get(4)?, name: row.get(5)?, level: row.get(6)?, detail: row.get(7)?,
+        }))?.collect::<rusqlite::Result<_>>()
+    }).map_err(read_error)?;
+    Ok(Json(Alerts { alerts }))
 }
 
 async fn next_admin_sse_event(
-    mut receiver: broadcast::Receiver<String>,
-) -> Option<(Result<Event, Infallible>, broadcast::Receiver<String>)> {
+    (mut receiver, guard): (broadcast::Receiver<String>, SsePresenceGuard),
+) -> Option<(Result<Event, Infallible>, (broadcast::Receiver<String>, SsePresenceGuard))> {
     match receiver.recv().await {
-        Ok(payload) => Some((Ok(Event::default().event("update").data(payload)), receiver)),
+        Ok(payload) => Some((Ok(Event::default().event("update").data(payload)), (receiver, guard))),
         Err(broadcast::error::RecvError::Lagged(_)) => Some((
             Ok(Event::default().event("update").data("{\"kind\":\"resync\"}")),
-            receiver,
+            (receiver, guard),
         )),
         Err(broadcast::error::RecvError::Closed) => None,
     }
 }
 
 async fn admin_event_stream(State(state): State<AdminState>, headers: HeaderMap) -> Response {
-    if !state.cleanup_and_check_cookie(&headers) {
-        return unauthorized_response();
-    }
+    let proctor = match state.require_auth(&headers) {
+        Ok(info) => info,
+        Err(err_resp) => return err_resp,
+    };
+    let presence_guard = state.register_sse_presence(&proctor);
     let receiver = state.admin_events_tx.subscribe();
     let initial = stream::once(async {
         Ok::<Event, Infallible>(Event::default().event("ready").data("{\"ok\":true}"))
     });
-    let updates = stream::unfold(receiver, next_admin_sse_event);
+    let updates = stream::unfold((receiver, presence_guard), next_admin_sse_event);
     let combined = futures_util::StreamExt::chain(initial, updates);
     let mut response = Sse::new(combined)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
@@ -1056,17 +1221,16 @@ fn remove_all_screenshots_contents(root: &FsPath) -> u64 {
 fn query_storage_counts(db: &DbPool, online_ids: &std::collections::HashSet<String>) -> (i64, i64, i64, i64, i64) {
     db.with_conn(|conn| {
         let (mut total_sessions, mut ended_sessions, mut online_sessions) = (0i64, 0i64, 0i64);
-        if let Ok(mut stmt) = conn.prepare("SELECT id, ended_at FROM sessions") {
-            if let Ok(rows) =
+        if let Ok(mut stmt) = conn.prepare("SELECT id, ended_at FROM sessions")
+            && let Ok(rows) =
                 stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)))
-            {
-                for (session_id, ended_at) in rows.flatten() {
-                    total_sessions += 1;
-                    if ended_at.is_some() {
-                        ended_sessions += 1;
-                    } else if online_ids.contains(&session_id) {
-                        online_sessions += 1;
-                    }
+        {
+            for (session_id, ended_at) in rows.flatten() {
+                total_sessions += 1;
+                if ended_at.is_some() {
+                    ended_sessions += 1;
+                } else if online_ids.contains(&session_id) {
+                    online_sessions += 1;
                 }
             }
         }
@@ -1076,10 +1240,8 @@ fn query_storage_counts(db: &DbPool, online_ids: &std::collections::HashSet<Stri
     })
 }
 
-async fn get_storage_stats(State(state): State<AdminState>, headers: HeaderMap) -> Response {
-    if !state.cleanup_and_check_cookie(&headers) {
-        return unauthorized_response();
-    }
+async fn get_storage_stats(State(state): State<AdminState>, headers: HeaderMap) -> JsonResult {
+    state.require_auth(&headers)?;
     let online_ids = state.ws_hub.online_session_ids();
     let (session_count, ended_count, online_count, event_count, screenshot_count) =
         query_storage_counts(&state.db, &online_ids);
@@ -1087,14 +1249,13 @@ async fn get_storage_stats(State(state): State<AdminState>, headers: HeaderMap) 
     let (screenshot_bytes, screenshot_files) = dir_size_bytes(&state.screenshots_dir);
     let db_bytes = db_total_bytes(&state.db_file);
 
-    Json(json!({
+    Ok(Json(json!({
         "sessionCount": session_count, "onlineCount": online_count,
         "endedCount": ended_count, "offlineCount": offline_count,
         "eventCount": event_count, "screenshotCount": screenshot_count,
         "screenshotFiles": screenshot_files, "screenshotBytes": screenshot_bytes,
         "dbBytes": db_bytes, "totalBytes": screenshot_bytes.saturating_add(db_bytes),
-    }))
-    .into_response()
+    })))
 }
 
 fn delete_session_batch(
@@ -1125,28 +1286,22 @@ async fn delete_session(
     State(state): State<AdminState>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
-) -> Response {
-    if !state.cleanup_and_check_cookie(&headers) {
-        return unauthorized_response();
-    }
+) -> JsonResult {
+    state.require_admin(&headers)?;
     if load_session_row(&state.db, &session_id).is_none() {
-        return json_error(StatusCode::NOT_FOUND, "会话不存在");
+        return Err(json_error(StatusCode::NOT_FOUND, "会话不存在"));
     }
-    let (counts, freed_bytes) = match delete_session_batch(&state, &[session_id.clone()], true, false) {
-        Ok(result) => result,
-        Err(err_resp) => return err_resp,
-    };
+    let (counts, freed_bytes) = delete_session_batch(&state, std::slice::from_ref(&session_id), true, false)?;
     state.broadcast_admin_event(json!({
         "kind": "cleanup", "scope": "session", "sessionId": session_id, "at": now_ms(),
     }));
-    Json(json!({
+    Ok(Json(json!({
         "ok": true,
         "deletedSessions": counts.deleted_sessions,
         "deletedEvents": counts.deleted_events,
         "deletedScreenshots": counts.deleted_screenshots,
         "freedBytes": freed_bytes,
-    }))
-    .into_response()
+    })))
 }
 
 fn cleanup_json_response(
@@ -1172,10 +1327,10 @@ fn cleanup_json_response(
 fn cleanup_ended_sessions(state: &AdminState, now: i64) -> Response {
     let target_ids: Vec<String> = state.db.with_conn(|conn| {
         let mut ids = Vec::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT id FROM sessions WHERE ended_at IS NOT NULL") {
-            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
-                ids.extend(rows.flatten());
-            }
+        if let Ok(mut stmt) = conn.prepare("SELECT id FROM sessions WHERE ended_at IS NOT NULL")
+            && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+        {
+            ids.extend(rows.flatten());
         }
         ids
     });
@@ -1191,14 +1346,13 @@ fn cleanup_offline_sessions(state: &AdminState, now: i64) -> Response {
     let online_ids = state.ws_hub.online_session_ids();
     let target_ids: Vec<String> = state.db.with_conn(|conn| {
         let mut ids = Vec::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT id, ended_at FROM sessions") {
-            if let Ok(rows) =
+        if let Ok(mut stmt) = conn.prepare("SELECT id, ended_at FROM sessions")
+            && let Ok(rows) =
                 stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)))
-            {
-                for (session_id, ended_at) in rows.flatten() {
-                    if ended_at.is_some() || !online_ids.contains(&session_id) {
-                        ids.push(session_id);
-                    }
+        {
+            for (session_id, ended_at) in rows.flatten() {
+                if ended_at.is_some() || !online_ids.contains(&session_id) {
+                    ids.push(session_id);
                 }
             }
         }
@@ -1221,10 +1375,10 @@ fn cleanup_older_than_sessions(state: &AdminState, body: &Value, now: i64) -> Re
     let online_ids = state.ws_hub.online_session_ids();
     let target_ids: Vec<String> = state.db.with_conn(|conn| {
         let mut ids = Vec::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT id FROM sessions WHERE created_at < ?1") {
-            if let Ok(rows) = stmt.query_map([cutoff], |row| row.get::<_, String>(0)) {
-                ids.extend(rows.flatten().filter(|session_id| !online_ids.contains(session_id)));
-            }
+        if let Ok(mut stmt) = conn.prepare("SELECT id FROM sessions WHERE created_at < ?1")
+            && let Ok(rows) = stmt.query_map([cutoff], |row| row.get::<_, String>(0))
+        {
+            ids.extend(rows.flatten().filter(|session_id| !online_ids.contains(session_id)));
         }
         ids
     });
@@ -1264,7 +1418,7 @@ fn cleanup_all_data(state: &AdminState, body: &Value, now: i64) -> Response {
 }
 
 async fn run_cleanup(State(state): State<AdminState>, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match state.require_auth_and_json(&headers, &bytes) {
+    let body = match state.require_admin_json(&headers, &bytes) {
         Ok(parsed) => parsed,
         Err(err_resp) => return err_resp,
     };
@@ -1283,13 +1437,11 @@ async fn run_cleanup(State(state): State<AdminState>, headers: HeaderMap, bytes:
     }
 }
 
-async fn get_checksums(State(state): State<AdminState>, headers: HeaderMap) -> Response {
-    if !state.cleanup_and_check_cookie(&headers) {
-        return unauthorized_response();
-    }
+async fn get_checksums(State(state): State<AdminState>, headers: HeaderMap) -> JsonResult {
+    state.require_auth(&headers)?;
     let policy = state.policy_store.get_all();
     let baselines = state.db.list_checksum_baselines();
-    Json(json!({
+    Ok(Json(json!({
         "checksumMode": policy.checksum_mode,
         "autoChecksum": policy.auto_checksum,
         "allowedClientChecksums": policy.allowed_client_checksums,
@@ -1298,35 +1450,24 @@ async fn get_checksums(State(state): State<AdminState>, headers: HeaderMap) -> R
         "serverVersion": state.server_integrity.version,
         "serverPlatform": state.server_integrity.platform(),
         "serverExeSize": state.server_integrity.exe_size,
-    }))
-    .into_response()
+    })))
 }
 
-async fn put_checksums(State(state): State<AdminState>, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match state.require_auth_and_json(&headers, &bytes) {
-        Ok(parsed) => parsed,
-        Err(err_resp) => return err_resp,
-    };
+async fn put_checksums(State(state): State<AdminState>, headers: HeaderMap, bytes: Bytes) -> JsonResult {
+    let body = state.require_admin_json(&headers, &bytes)?;
     let mode = body.get("checksumMode").and_then(|val| val.as_str()).unwrap_or("audit");
     let auto_checksum = body.get("autoChecksum").and_then(|val| val.as_bool());
     let allowed = body
         .get("allowedClientChecksums")
         .cloned()
         .unwrap_or(Value::Array(Vec::new()));
-    match state.policy_store.update_checksums(mode, auto_checksum, &allowed) {
-        Ok(updated) => {
-            state.broadcast_admin_event(json!({ "kind": "policy_updated", "at": now_ms() }));
-            Json(json!({ "policy": updated, "baselines": state.db.list_checksum_baselines() }))
-                .into_response()
-        }
-        Err(err) => json_error(StatusCode::BAD_REQUEST, err),
-    }
+    let updated = state.policy_store.update_checksums(mode, auto_checksum, &allowed).map_err(bad_request)?;
+    state.broadcast_admin_event(json!({ "kind": "policy_updated", "at": now_ms() }));
+    Ok(Json(json!({ "policy": updated, "baselines": state.db.list_checksum_baselines() })))
 }
 
-async fn rescan_checksums(State(state): State<AdminState>, headers: HeaderMap) -> Response {
-    if !state.cleanup_and_check_cookie(&headers) {
-        return unauthorized_response();
-    }
+async fn rescan_checksums(State(state): State<AdminState>, headers: HeaderMap) -> JsonResult {
+    state.require_admin(&headers)?;
     let discovered = discover_client_checksums(&state.data_dir, &state.server_integrity.sha256);
     let now = now_ms();
     state.db.clear_baselines_by_source("sha256sums_file");
@@ -1335,62 +1476,434 @@ async fn rescan_checksums(State(state): State<AdminState>, headers: HeaderMap) -
         state.db.upsert_checksum_baseline(&item.platform, &item.sha256, "sha256sums_file", &item.label, now);
     }
     state.broadcast_admin_event(json!({ "kind": "policy_updated", "at": now }));
-    Json(json!({
+    Ok(Json(json!({
         "ok": true, "loadedCount": loaded_count, "baselines": state.db.list_checksum_baselines(),
-    }))
-    .into_response()
+    })))
 }
 
-async fn reset_auto_baselines(State(state): State<AdminState>, headers: HeaderMap) -> Response {
-    if !state.cleanup_and_check_cookie(&headers) {
-        return unauthorized_response();
-    }
+async fn reset_auto_baselines(State(state): State<AdminState>, headers: HeaderMap) -> JsonResult {
+    state.require_admin(&headers)?;
     let cleared_count = state.db.clear_baselines_by_source("auto_baseline");
     state.broadcast_admin_event(json!({ "kind": "policy_updated", "at": now_ms() }));
-    Json(json!({
+    Ok(Json(json!({
         "ok": true, "cleared": cleared_count, "baselines": state.db.list_checksum_baselines(),
-    }))
-    .into_response()
+    })))
 }
 
-async fn delete_baseline(State(state): State<AdminState>, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match state.require_auth_and_json(&headers, &bytes) {
-        Ok(parsed) => parsed,
-        Err(err_resp) => return err_resp,
-    };
+async fn delete_baseline(State(state): State<AdminState>, headers: HeaderMap, bytes: Bytes) -> JsonResult {
+    let body = state.require_admin_json(&headers, &bytes)?;
     let platform = body.get("platform").and_then(|val| val.as_str()).unwrap_or("");
     let sha256_hash = body.get("sha256").and_then(|val| val.as_str()).unwrap_or("");
     if platform.is_empty() || sha256_hash.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "缺少 platform 或 sha256 参数");
+        return Err(bad_request("缺少 platform 或 sha256 参数"));
     }
     let deleted_count = state.db.delete_checksum_baseline(platform, sha256_hash);
     state.broadcast_admin_event(json!({ "kind": "policy_updated", "at": now_ms() }));
-    Json(json!({
+    Ok(Json(json!({
         "ok": true, "deleted": deleted_count, "baselines": state.db.list_checksum_baselines(),
-    }))
-    .into_response()
+    })))
 }
 
-async fn trust_checksum(State(state): State<AdminState>, headers: HeaderMap, bytes: Bytes) -> Response {
-    let body = match state.require_auth_and_json(&headers, &bytes) {
-        Ok(parsed) => parsed,
-        Err(err_resp) => return err_resp,
-    };
+async fn trust_checksum(State(state): State<AdminState>, headers: HeaderMap, bytes: Bytes) -> JsonResult {
+    let body = state.require_admin_json(&headers, &bytes)?;
     let sha256_hash = body.get("sha256").and_then(|val| val.as_str()).unwrap_or("");
-    match state.policy_store.trust_client_checksum(sha256_hash) {
-        Ok(updated) => {
-            state.broadcast_admin_event(json!({ "kind": "policy_updated", "at": now_ms() }));
-            Json(json!({ "policy": updated })).into_response()
-        }
-        Err(err) => json_error(StatusCode::BAD_REQUEST, err),
+    let updated = state.policy_store.trust_client_checksum(sha256_hash).map_err(bad_request)?;
+    state.broadcast_admin_event(json!({ "kind": "policy_updated", "at": now_ms() }));
+    Ok(Json(json!({ "policy": updated })))
+}
+
+fn validate_proctor_username(raw: &str) -> Result<String, String> {
+    let username = raw.trim().to_ascii_lowercase();
+    if username.len() < 2 || username.len() > 40 {
+        return Err("监考员账号长度需为 2-40 个字符".to_string());
     }
+    if username == "admin" {
+        return Err("admin 为内置主管理员保留账号".to_string());
+    }
+    if !username
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err("监考员账号仅支持字母、数字、下划线、短横线或点号".to_string());
+    }
+    Ok(username)
+}
+
+fn validate_proctor_display_name(raw: &str, fallback: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let candidate = if trimmed.is_empty() { fallback } else { trimmed };
+    let count = candidate.chars().count();
+    if count == 0 || count > 40 {
+        return Err("监考员姓名长度需为 1-40 个字符".to_string());
+    }
+    if candidate.chars().any(|ch| (ch as u32) < 0x20 || ch as u32 == 0x7f) {
+        return Err("监考员姓名包含非法控制字符".to_string());
+    }
+    Ok(candidate.to_string())
+}
+
+fn normalize_proctor_role(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim) {
+        Some("admin") => "admin",
+        _ => "proctor",
+    }
+}
+
+fn serialize_proctor_record(record: &ProctorRecord, online_ids: &std::collections::HashSet<String>) -> Value {
+    json!({
+        "id": record.id,
+        "username": record.username,
+        "displayName": record.display_name,
+        "role": record.role,
+        "enabled": record.enabled,
+        "online": online_ids.contains(&record.id),
+        "createdAt": record.created_at,
+        "lastLoginAt": record.last_login_at,
+    })
+}
+
+async fn list_proctors(State(state): State<AdminState>, headers: HeaderMap) -> JsonResult {
+    let current = state.require_auth(&headers)?;
+    let online_proctors = state.list_online_proctors();
+    let online_ids: std::collections::HashSet<String> = online_proctors
+        .iter()
+        .filter_map(|item| item.get("id").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    let proctors: Vec<Value> = state
+        .db
+        .list_proctors()
+        .iter()
+        .map(|rec| serialize_proctor_record(rec, &online_ids))
+        .collect();
+    Ok(Json(json!({
+        "currentProctor": serialize_session_proctor(&current),
+        "proctors": proctors,
+        "onlineProctors": online_proctors,
+    })))
+}
+
+async fn create_proctor(State(state): State<AdminState>, headers: HeaderMap, bytes: Bytes) -> JsonResult {
+    let body = state.require_admin_json(&headers, &bytes)?;
+    let username = validate_proctor_username(
+        body.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+    ).map_err(bad_request)?;
+    let display_name = validate_proctor_display_name(
+        body.get("displayName").and_then(|v| v.as_str()).unwrap_or(""),
+        &username,
+    ).map_err(bad_request)?;
+    let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    if password.len() < 4 || password.len() > 128 {
+        return Err(bad_request("密码长度需为 4-128 个字符"));
+    }
+    let role = normalize_proctor_role(body.get("role").and_then(|v| v.as_str())).to_string();
+    let (salt, hash) = hash_proctor_password(password);
+    let now = now_ms();
+    let record = ProctorRecord {
+        id: format!("proc-{}", random_b64url(12)),
+        username,
+        display_name,
+        password_salt: salt,
+        password_hash: hash,
+        role,
+        enabled: true,
+        created_at: now,
+        last_login_at: None,
+    };
+    state.db.create_proctor(&record).map_err(|err| json_error(StatusCode::CONFLICT, err))?;
+    state.broadcast_admin_event(json!({ "kind": "proctor_presence", "at": now }));
+    Ok(Json(json!({
+        "ok": true,
+        "proctor": {
+            "id": record.id,
+            "username": record.username,
+            "displayName": record.display_name,
+            "role": record.role,
+            "enabled": record.enabled,
+            "createdAt": record.created_at,
+        }
+    })))
+}
+
+async fn update_proctor(
+    State(state): State<AdminState>,
+    Path(proctor_id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> JsonResult {
+    let body = state.require_admin_json(&headers, &bytes)?;
+    if proctor_id == "admin" {
+        return Err(bad_request("内置主管理员账号不可通过此接口修改"));
+    }
+    let Some(existing) = state.db.get_proctor_by_id(&proctor_id) else {
+        return Err(json_error(StatusCode::NOT_FOUND, "监考员账号不存在"));
+    };
+    let display_name = match body.get("displayName").and_then(|v| v.as_str()) {
+        Some(raw) => validate_proctor_display_name(raw, &existing.username).map_err(bad_request)?,
+        None => existing.display_name.clone(),
+    };
+    let role = body
+        .get("role")
+        .and_then(|v| v.as_str())
+        .map(|r| normalize_proctor_role(Some(r)).to_string())
+        .unwrap_or_else(|| existing.role.clone());
+    let enabled = body
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(existing.enabled);
+    let password_pair = match body.get("password").and_then(|v| v.as_str()) {
+        Some(new_pass) if !new_pass.is_empty() => {
+            if new_pass.len() < 4 || new_pass.len() > 128 {
+                return Err(bad_request("新密码长度需为 4-128 个字符"));
+            }
+            Some(hash_proctor_password(new_pass))
+        }
+        _ => None,
+    };
+    let password_ref = password_pair.as_ref().map(|(s, h)| (s.as_str(), h.as_str()));
+    state.db.update_proctor(&proctor_id, &display_name, &role, enabled, password_ref)
+        .map_err(|err| json_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    if !enabled {
+        state.db.delete_admin_sessions_by_proctor(&proctor_id);
+        state.remove_online_proctor(&proctor_id);
+    }
+    state.broadcast_admin_event(json!({ "kind": "proctor_presence", "at": now_ms() }));
+    Ok(Json(json!({
+        "ok": true,
+        "proctor": {
+            "id": proctor_id,
+            "username": existing.username,
+            "displayName": display_name,
+            "role": role,
+            "enabled": enabled,
+        }
+    })))
+}
+
+async fn delete_proctor(
+    State(state): State<AdminState>,
+    Path(proctor_id): Path<String>,
+    headers: HeaderMap,
+) -> JsonResult {
+    state.require_admin(&headers)?;
+    if proctor_id == "admin" {
+        return Err(bad_request("不能删除内置主管理员账号"));
+    }
+    match state.db.delete_proctor(&proctor_id) {
+        Ok(0) => Err(json_error(StatusCode::NOT_FOUND, "监考员账号不存在")),
+        Ok(_) => {
+            state.remove_online_proctor(&proctor_id);
+            state.broadcast_admin_event(json!({ "kind": "proctor_presence", "at": now_ms() }));
+            Ok(Json(json!({ "ok": true })))
+        }
+        Err(err) => Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, err)),
+    }
+}
+
+async fn assign_session_proctor(
+    State(state): State<AdminState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> JsonResult {
+    let (current, body) = state.require_auth_and_json(&headers, &bytes)?;
+    let Some(session) = load_session_row(&state.db, &session_id) else {
+        return Err(json_error(StatusCode::NOT_FOUND, "会话不存在"));
+    };
+    let action = body
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("claim");
+    let now = now_ms();
+    let (next_id, next_name, next_at): (Option<String>, Option<String>, Option<i64>) = match action {
+        "claim" => {
+            if let Some(ref existing_id) = session.assigned_proctor_id
+                && !existing_id.is_empty()
+                && existing_id != &current.proctor_id
+                && !current.is_admin()
+            {
+                let owner = session.assigned_proctor_name.as_deref().unwrap_or("其他监考员");
+                return Err(json_error(StatusCode::CONFLICT, format!("该考生已由「{owner}」认领监考")));
+            }
+            (Some(current.proctor_id.clone()), Some(current.display_name.clone()), Some(now))
+        }
+        "release" => {
+            if let Some(ref existing_id) = session.assigned_proctor_id
+                && !existing_id.is_empty()
+                && existing_id != &current.proctor_id
+                && !current.is_admin()
+            {
+                return Err(json_error(StatusCode::FORBIDDEN, "仅管理员或当前负责监考员可取消认领"));
+            }
+            (None, None, None)
+        }
+        "assign" => {
+            if !current.is_admin() {
+                return Err(forbidden_response());
+            }
+            let target_id = body.get("proctorId").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+            if target_id.is_empty() {
+                (None, None, None)
+            } else if target_id == "admin" {
+                (Some("admin".to_string()), Some("主管理员".to_string()), Some(now))
+            } else if let Some(target) = state.db.get_proctor_by_id(target_id) {
+                (Some(target.id), Some(target.display_name), Some(now))
+            } else {
+                return Err(json_error(StatusCode::NOT_FOUND, "目标监考员不存在"));
+            }
+        }
+        _ => return Err(bad_request("无效的分配操作（可选：claim / release / assign）")),
+    };
+    state.db.assign_session_proctor(&session_id, next_id.as_deref(), next_name.as_deref(), next_at)
+        .map_err(|err| json_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    state.broadcast_admin_event(json!({
+        "kind": "assignment_updated",
+        "sessionId": session_id,
+        "at": now,
+    }));
+    let assigned = match (&next_id, &next_name) {
+        (Some(id), Some(name)) => json!({ "id": id, "name": name, "assignedAt": next_at }),
+        _ => Value::Null,
+    };
+    Ok(Json(json!({ "ok": true, "assignedProctor": assigned })))
+}
+
+async fn get_session_processes(
+    State(state): State<AdminState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> JsonResult {
+    state.require_auth(&headers)?;
+    if load_session_row(&state.db, &session_id).is_none() {
+        return Err(json_error(StatusCode::NOT_FOUND, "会话不存在"));
+    }
+    let pub_status = state.ws_hub.get_publisher_status(&session_id);
+    let cached = state.ws_hub.get_cached_process_list(&session_id);
+    Ok(Json(json!({
+        "online": pub_status.online,
+        "supportsProcessList": pub_status.supports_process_list,
+        "snapshot": cached,
+    })))
+}
+
+async fn refresh_session_processes(
+    State(state): State<AdminState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> JsonResult {
+    let (proctor, body) = state.require_auth_and_json(&headers, &bytes)?;
+    if load_session_row(&state.db, &session_id).is_none() {
+        return Err(json_error(StatusCode::NOT_FOUND, "会话不存在"));
+    }
+    let include_cmdline = body
+        .get("includeCmdline")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    match state
+        .ws_hub
+        .request_process_list(&session_id, include_cmdline, PROCESS_LIST_TIMEOUT_MS)
+        .await
+    {
+        Ok(snapshot) => Ok(Json(json!({
+            "ok": true,
+            "requestedBy": proctor.display_name,
+            "snapshot": snapshot,
+        }))),
+        Err(err) => Err(json_error(StatusCode::CONFLICT, err)),
+    }
+}
+
+async fn send_session_warning(
+    State(state): State<AdminState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> JsonResult {
+    let (proctor, body) = state.require_auth_and_json(&headers, &bytes)?;
+    let Some(session) = load_session_row(&state.db, &session_id) else {
+        return Err(json_error(StatusCode::NOT_FOUND, "会话不存在"));
+    };
+    let raw_reason = body
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let reason: String = if raw_reason.is_empty() {
+        DEFAULT_VIOLATION_REASON.to_string()
+    } else {
+        raw_reason.chars().take(400).collect()
+    };
+    let severity = match body.get("severity").and_then(|v| v.as_str()).map(str::trim) {
+        Some("severe") => "severe",
+        _ => "warning",
+    };
+    let issued_at = now_ms();
+    let warning_id = format!("warn-{}", random_b64url(12));
+    let event_id = format!("pwarn-{}", random_b64url(12));
+    let severity_label = if severity == "severe" { "严重违规警告" } else { "违规警告" };
+    let event_detail = format!("[监考员：{} | {}] {}", proctor.display_name, severity_label, reason);
+
+    let ws_payload = json!({
+        "type": "violation_warning",
+        "warningId": warning_id,
+        "reason": reason,
+        "severity": severity,
+        "proctorName": proctor.display_name,
+        "issuedAt": issued_at,
+    });
+    let delivered = state.ws_hub.send_violation_warning(&session_id, ws_payload);
+
+    let persist_res = state.db.with_conn(|conn| {
+        conn.execute(
+            "INSERT OR IGNORE INTO events (
+                id, session_id, local_session_id, at, type, name, level, detail, url, tab_id, received_at
+             ) VALUES (?1, ?2, '', ?3, 'proctor_warning', '监考老师发出违规警告', 'warning', ?4, '', 0, ?3)",
+            rusqlite::params![event_id, session_id, issued_at, event_detail],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET last_event_at = ?1 WHERE id = ?2",
+            rusqlite::params![issued_at, session_id],
+        )?;
+        Ok::<(), rusqlite::Error>(())
+    });
+    if let Err(err) = persist_res {
+        return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("记录违规警告事件失败：{err}")));
+    }
+
+    state.broadcast_admin_event(json!({
+        "kind": "proctor_warning",
+        "sessionId": session_id,
+        "username": session.username,
+        "proctorId": proctor.proctor_id,
+        "proctorName": proctor.display_name,
+        "severity": severity,
+        "reason": reason,
+        "delivered": delivered,
+        "at": issued_at,
+    }));
+
+    Ok(Json(json!({
+        "ok": true,
+        "delivered": delivered,
+        "queued": !delivered,
+        "warningId": warning_id,
+        "eventId": event_id,
+        "proctorName": proctor.display_name,
+        "severity": severity,
+        "reason": reason,
+        "issuedAt": issued_at,
+    })))
 }
 
 pub fn create_admin_router(state: AdminState) -> Router {
     Router::new()
         .route("/login", post(login))
         .route("/logout", post(logout))
+        .route("/me", get(get_me))
         .route("/meta", get(get_meta))
+        .route("/proctors", get(list_proctors).post(create_proctor))
+        .route("/proctors/{id}", axum::routing::put(update_proctor).delete(delete_proctor))
         .route("/policy", get(get_policy).put(put_policy))
         .route("/rules", get(get_admin_rules).put(put_admin_rules))
         .route("/checksums", get(get_checksums).put(put_checksums))
@@ -1404,6 +1917,10 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route("/stream", get(admin_event_stream))
         .route("/sessions", get(list_sessions))
         .route("/sessions/{id}", get(get_session_detail).delete(delete_session))
+        .route("/sessions/{id}/assign", post(assign_session_proctor))
+        .route("/sessions/{id}/processes", get(get_session_processes))
+        .route("/sessions/{id}/processes/refresh", post(refresh_session_processes))
+        .route("/sessions/{id}/warn", post(send_session_warning))
         .route("/sessions/{id}/screenshots/{seq}", get(get_screenshot))
         .route("/sessions/{id}/viewer-ticket", post(issue_viewer_ticket))
         .route("/sessions/{id}/events.csv", get(export_events_csv))

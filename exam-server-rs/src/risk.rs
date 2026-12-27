@@ -65,43 +65,39 @@ pub fn is_integrity_event(event_type: &str) -> bool {
     INTEGRITY_EVENT_TYPES.contains(&event_type)
 }
 
-fn query_distinct_column_set(conn: &rusqlite::Connection, sql: &str) -> HashSet<String> {
-    let mut values = HashSet::new();
-    let Ok(mut stmt) = conn.prepare(sql) else {
-        return values;
+const VALID_DEVICES: &str = "FROM sessions WHERE installation_id IS NOT NULL AND installation_id != ''";
+
+fn group_endpoints(key: &str, other: &str) -> String {
+    // Two separate aggregates let SQLite seek to both ends of the index.
+    // MIN and MAX in one aggregate would still visit every duplicate.
+    let group = format!("{VALID_DEVICES} AND {key} = ?1");
+    format!("SELECT ?1 WHERE (SELECT MIN({other}) {group}) <> (SELECT MAX({other}) {group})")
+}
+
+// Look up each key independently: restricting both would hide the conflicts.
+pub(crate) fn cross_use_sets(
+    conn: &rusqlite::Connection,
+    target: Option<(&str, &str)>,
+) -> rusqlite::Result<CrossUseSets> {
+    let groups = |key: &str, other: &str, filter: Option<&str>| -> rusqlite::Result<HashSet<String>> {
+        if filter == Some("") {
+            return Ok(HashSet::new());
+        }
+        let sql = if filter.is_some() {
+            group_endpoints(key, other)
+        } else {
+            format!("SELECT {key} {VALID_DEVICES} GROUP BY {key} HAVING MIN({other}) <> MAX({other})")
+        };
+        conn.prepare_cached(&sql)?.query_map(rusqlite::params_from_iter(filter), |row| row.get(0))?.collect()
     };
-    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
-        return values;
-    };
-    for value in rows.flatten() {
-        values.insert(value);
-    }
-    values
+    Ok(CrossUseSets {
+        cross_installations: groups("installation_id", "username", target.map(|t| t.0))?,
+        cross_usernames: groups("username", "installation_id", target.map(|t| t.1))?,
+    })
 }
 
 pub fn build_cross_use_sets(db: &DbPool) -> CrossUseSets {
-    db.with_conn(|conn| {
-        let cross_installations = query_distinct_column_set(
-            conn,
-            "SELECT installation_id
-             FROM sessions
-             WHERE installation_id IS NOT NULL AND installation_id != ''
-             GROUP BY installation_id
-             HAVING COUNT(DISTINCT username) > 1",
-        );
-        let cross_usernames = query_distinct_column_set(
-            conn,
-            "SELECT username
-             FROM sessions
-             WHERE installation_id IS NOT NULL AND installation_id != ''
-             GROUP BY username
-             HAVING COUNT(DISTINCT installation_id) > 1",
-        );
-        CrossUseSets {
-            cross_installations,
-            cross_usernames,
-        }
-    })
+    db.with_conn(|conn| cross_use_sets(conn, None)).unwrap_or_default()
 }
 
 pub struct RiskInput<'a> {
@@ -172,7 +168,7 @@ fn append_session_health_risks(input: &RiskInput<'_>, risks: &mut Vec<RiskFlag>)
     }
     if let Some(last_screenshot_at) = input.last_screenshot_at.filter(|_| input.publisher_online) {
         let interval_secs = if input.screenshot_interval_seconds > 0 {
-            input.screenshot_interval_seconds as i64
+            i128::from(input.screenshot_interval_seconds)
         } else {
             15
         };
@@ -181,7 +177,7 @@ fn append_session_health_risks(input: &RiskInput<'_>, risks: &mut Vec<RiskFlag>)
         } else {
             3 * interval_secs
         };
-        if input.now_ms - last_screenshot_at > stall_secs * 1000 {
+        if i128::from(input.now_ms) - i128::from(last_screenshot_at) > stall_secs * 1000 {
             push_flag(risks, "screenshot_stalled", "medium", "截图中断");
         }
     }
@@ -195,4 +191,41 @@ pub fn compute_risk_flags(input: RiskInput<'_>) -> Vec<RiskFlag> {
     }
     append_session_health_risks(&input, &mut risks);
     risks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::StatementStatus::VmStep;
+
+    #[test]
+    fn detail_seeks_both_endpoints_even_with_duplicate_history_and_legacy_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        DbPool::open(&path).unwrap().with_conn(|db| db.execute_batch(
+            "DROP INDEX idx_sessions_by_account;
+             DROP INDEX idx_sessions_by_device;
+             CREATE INDEX idx_sessions_username ON sessions(username);
+             CREATE INDEX idx_sessions_installation ON sessions(installation_id);
+             WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<10000)
+             INSERT INTO sessions(id,token_hash,username,installation_id,created_at)
+             SELECT i,'stub','x','x',i FROM ids;"
+        ).unwrap());
+        DbPool::open(&path).unwrap().with_conn(|db| {
+            for conflict in [false, true] {
+                if conflict {
+                    db.execute_batch("INSERT INTO sessions(id,token_hash,username,installation_id,created_at)
+                        VALUES('left','stub','x','a',0),('right','stub','z','x',0)").unwrap();
+                }
+                for (key, other) in [("username", "installation_id"), ("installation_id", "username")] {
+                    let mut stmt = db.prepare(&group_endpoints(key, other)).unwrap();
+                    assert_eq!(stmt.exists(["x"]).unwrap(), conflict);
+                    // Count SQLite VM instructions, independent of clock speed and disk cache.
+                    let steps = stmt.get_status(VmStep);
+                    assert!(steps < 500, "{key}: {steps} steps for 10,000 repeated logins");
+                }
+            }
+            assert_eq!(db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap(), 10002);
+        });
+    }
 }
