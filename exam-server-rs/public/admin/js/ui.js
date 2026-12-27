@@ -1,6 +1,7 @@
 import { apiFetch } from "./api.js";
 
 const paths = {
+  trash: "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7",
   grid: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
   compact: "M3 3h4v4H3zM10 3h4v4h-4zM17 3h4v4h-4zM3 10h4v4H3zM10 10h4v4h-4zM17 10h4v4h-4zM3 17h4v4H3zM10 17h4v4h-4zM17 17h4v4h-4z",
   table: "M3 4h18v16H3zM3 9h18M3 14.5h18M9 9v11",
@@ -300,7 +301,11 @@ export function renderFilterPills(container, defs, activeKey, onSelect, withIcon
         onSelect(filterDef.key);
       },
     });
-    if (withIcons) buttonEl.prepend(icon(filterDef.key, 14));
+    if (withIcons) {
+      buttonEl.setAttribute("aria-label", filterDef.label);
+      buttonEl.title = filterDef.label;
+      buttonEl.prepend(icon(filterDef.key, 14));
+    }
     buttonMap.set(filterDef.key, buttonEl);
     container.appendChild(buttonEl);
   }

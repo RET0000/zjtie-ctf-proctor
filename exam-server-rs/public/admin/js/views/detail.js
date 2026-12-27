@@ -103,7 +103,6 @@ function renderDetailHeader(view, detailSyncPill, onRefresh) {
   });
   view.warnBtn = warnBtn;
   const headerActions = [
-    view.statusBadgeHost,
     warnBtn,
     view.claimBtn,
     createElement("button", { type: "button", class: "btn btn-secondary btn-sm", text: "刷新数据", onclick: onRefresh }),
@@ -116,16 +115,16 @@ function renderDetailHeader(view, detailSyncPill, onRefresh) {
     }));
   }
   headerActions.push(createElement("a", { href: "#/sessions", class: "btn btn-secondary btn-sm", text: "返回列表" }));
-  return createElement("div", { class: "page-header" }, [
+  return createElement("div", { class: "page-header detail-heading" }, [
     createElement("div", {}, [
-      createElement("div", { style: "display:flex;align-items:center;gap:10px;flex-wrap:wrap;" }, [
-        createElement("h1", { class: "page-title", text: `考生监考详情：${view.session.username}` }),
-        detailSyncPill,
+      createElement("div", { class: "section-actions" }, [
+        createElement("h1", { class: "page-title", text: view.session.username }),
+        view.statusBadgeHost, detailSyncPill,
       ]),
       createElement("div", { class: "muted", text: `会话 ID：${view.session.id} · 开始于 ${formatTime(view.session.createdAt)}` }),
       view.collabBadgesHost,
     ]),
-    createElement("div", { style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap;" }, headerActions),
+    createElement("div", { class: "section-actions detail-actions" }, headerActions),
   ]);
 }
 
@@ -236,7 +235,7 @@ function buildCandidateSwitcher(currentSessionId) {
   const prevBtn = createElement("button", { type: "button", class: "btn btn-secondary btn-sm", text: "← 上一位", disabled: "" });
   const nextBtn = createElement("button", { type: "button", class: "btn btn-secondary btn-sm", text: "下一位 →", disabled: "" });
   const selectEl = createElement("select", { class: "form-control candidate-select", "aria-label": "快速切换考生" });
-  const posEl = createElement("span", { class: "candidate-pos", text: "加载考生列表…" });
+  const posEl = createElement("span", { class: "candidate-pos", title: "按在线状态和风险优先级排序", text: "加载考生列表…" });
   const navigate = (id) => {
     if (id && id !== currentSessionId) location.hash = `#/session/${encodeURIComponent(id)}`;
   };
@@ -260,7 +259,7 @@ function buildCandidateSwitcher(currentSessionId) {
     if (selectEl.selectedIndex !== selected) selectEl.selectedIndex = selected;
     prevBtn.disabled = curIdx <= 0;
     nextBtn.disabled = curIdx < 0 || curIdx >= count - 1;
-    posEl.textContent = curIdx >= 0 ? `巡考进度 ${curIdx + 1} / ${count}（按在线/高风险排序）` : `共 ${count} 个会话`;
+    posEl.textContent = curIdx >= 0 ? `巡考进度 ${curIdx + 1} / ${count}` : `共 ${count} 个会话`;
   };
   return { barEl: createElement("div", { class: "card candidate-switcher" }, [prevBtn, selectEl, nextBtn, posEl]), update };
 }
@@ -301,7 +300,7 @@ function createDetailSectionState(session, signal) {
   return {
     session, signal,
     history: createDetailHistory(session),
-    statusBadgeHost: createElement("span"), detailStats: createElement("div", { class: "stats-grid" }),
+    statusBadgeHost: createElement("span"), detailStats: createElement("div", { class: "stats-grid detail-stats" }),
     collabBadgesHost: createElement("div", { class: "risk-list", style: "margin-top:6px;" }),
     claimBtn: createElement("button", { type: "button", class: "btn btn-secondary btn-sm", text: "认领监考" }),
     riskBadgesHost: createElement("div", { style: "margin-bottom:14px;" }),

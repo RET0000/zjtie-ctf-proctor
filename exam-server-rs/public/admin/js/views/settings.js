@@ -3,20 +3,20 @@ import { createElement, showAlertBox, showToast, splitListInput } from "../ui.js
 import { checkboxRow, createAdminActions, formField, pageHeader } from "./admin-forms.js";
 
 const features = {
-  collectDevice: "采集设备信息 (collectDevice)",
-  vmCheck: "虚拟机检测 (vmCheck)",
-  blockSuspectedVM: "拦截疑似虚拟机 (blockSuspectedVM)",
-  aiDetect: "AI 工具、Agent 与中转站/本地模型流量检测 + 防隐身反制 (aiDetect)",
-  screenSwitchDetect: "启用切屏检测 (screenSwitchDetect，CTF 竞赛建议保持关闭以避免切换工具误报)",
+  collectDevice: "采集设备信息",
+  vmCheck: "检测虚拟机",
+  blockSuspectedVM: "拦截疑似虚拟机",
+  aiDetect: "检测 AI 工具、代理与本地模型流量，识别隐藏窗口",
+  screenSwitchDetect: "检测切屏（CTF 竞赛中切换工具可能触发误报）",
 };
 
 const ruleFields = {
-  domains: ["自定义黑名单域名（domains）", "每行一个域名，如 my-ai-relay.com（与内置规则叠加生效）"],
-  processes: ["自定义黑名单进程（processes）", "每行一个进程名，如 custom-agent.exe 或 todesk.exe"],
-  cmdlines: ["自定义命令行特征（cmdlines）", "每行一个命令行特征关键词，如 --openai-proxy"],
-  apiPaths: ["自定义 API 路径特征（apiPaths）", "每行一个 API 路径特征，如 /v2/chat/completions"],
-  windowKeywords: ["自定义窗口标题关键词（windowKeywords）", "每行一个窗口标题关键词，如 远程协助"],
-  remotePorts: ["自定义远控高危端口（remotePorts，1-65535）", "逗号分隔自定义远控端口，如 3389, 5900, 21116（内置已含向日葵/ToDesk/AnyDesk/RustDesk/TeamViewer/VNC/RDP）"],
+  domains: ["自定义黑名单域名", "每行一个域名，如 my-ai-relay.com（与内置规则叠加生效）"],
+  processes: ["自定义黑名单进程", "每行一个进程名，如 custom-agent.exe 或 todesk.exe"],
+  cmdlines: ["自定义命令行特征", "每行一个命令行特征关键词，如 --openai-proxy"],
+  apiPaths: ["自定义 API 路径特征", "每行一个 API 路径特征，如 /v2/chat/completions"],
+  windowKeywords: ["自定义窗口标题关键词", "每行一个窗口标题关键词，如 远程协助"],
+  remotePorts: ["自定义远控高危端口（1–65535）", "逗号分隔自定义远控端口，如 3389, 5900, 21116（内置已含向日葵/ToDesk/AnyDesk/RustDesk/TeamViewer/VNC/RDP）"],
 };
 
 function section(title, ...fields) {
@@ -61,27 +61,27 @@ function buildSettingsFormSections(policy, badge) {
   const flags = { aiDetect: true, ...policy.features };
   return [
     section("基本考试配置",
-      checkboxRow("enabled", "开放考试平台（enabled）", policy.enabled),
-      formField("examUrl", "考试平台入口地址（examUrl，支持 HTTP/HTTPS）",
+      checkboxRow("enabled", "开放考试平台", policy.enabled),
+      formField("examUrl", "考试平台入口地址（HTTP 或 HTTPS）",
         createElement("input", { type: "text", class: "form-control", value: policy.examUrl }), "margin-top:10px;"),
-      formField("allowedOrigins", "允许监控的附加源地址（allowedOrigins，每行一个 URL）", textarea((policy.allowedOrigins || []).join("\n"), 3)),
-      formField("examNotice", "考试须知（examNotice）", textarea(policy.examNotice || "", 4))
+      formField("allowedOrigins", "允许监控的附加源地址（每行一个 URL）", textarea((policy.allowedOrigins || []).join("\n"), 3)),
+      formField("examNotice", "考试须知", textarea(policy.examNotice || "", 4))
     ),
     section("截屏与 AI 检测连拍策略",
       createElement("div", { class: "form-row" }, [
         formField("screenshotIntervalSeconds", "定时截图间隔", interval),
-        formField("switchInterval", "检测连拍间隔（1-60 秒，Rust 客户端由 AI 工具检测触发）",
+        formField("switchInterval", "连拍间隔（1–60 秒）",
           createElement("input", { type: "number", class: "form-control", min: 1, max: 60, value: policy.switchInterval ?? 2 })),
-        formField("switchCount", "检测连拍张数（1-30 张）",
+        formField("switchCount", "连拍张数（1–30 张）",
           createElement("input", { type: "number", class: "form-control", min: 1, max: 30, value: policy.switchCount ?? 3 })),
       ])
     ),
     section("防作弊与 AI 检测开关", ...Object.entries(features).map(([name, label]) => checkboxRow(name, label, flags[name]))),
     buildDetectionRulesSection(policy.detectionRules || {}, badge),
     section("安全接入与考生白名单",
-      formField("enrollmentToken", "接入令牌（enrollmentToken）",
+      formField("enrollmentToken", "接入令牌",
         createElement("input", { type: "text", class: "form-control", value: policy.enrollmentToken || "", placeholder: "留空表示不校验插件接入令牌" })),
-      formField("allowedUsernames", "考生白名单（allowedUsernames，每行一个）", textarea((policy.allowedUsernames || []).join("\n"), 4, "每行一个考生账号，留空表示允许任意账号"))
+      formField("allowedUsernames", "考生白名单（每行一个账号）", textarea((policy.allowedUsernames || []).join("\n"), 4, "每行一个考生账号，留空表示允许任意账号"))
     ),
   ];
 }
@@ -102,6 +102,41 @@ function collectPolicy(fields) {
   };
 }
 
+function policyNavigation(sections, signal) {
+  const nav = createElement("nav", { class: "policy-nav", "aria-label": "策略分区" });
+  const labels = ["基本配置", "截图与连拍", "检测开关", "自定义规则", "接入与白名单"];
+  sections.forEach((section, index) => {
+    section.id = "policy-section-" + index;
+    const heading = section.querySelector("h2");
+    heading.tabIndex = -1;
+    const number = String(index + 1).padStart(2, "0");
+    const button = createElement("button", {
+      type: "button", "aria-controls": section.id,
+      onclick: () => {
+        section.scrollIntoView({ block: "start" });
+        heading.focus({ preventScroll: true });
+      },
+    }, [createElement("span", { text: number, "aria-hidden": "true" }), labels[index]]);
+    nav.append(button);
+  });
+  // The section near the top of the viewport is the current one.
+  let active;
+  function updateLocation() {
+    const atBottom = window.scrollY + innerHeight >= document.documentElement.scrollHeight - 2;
+    const index = atBottom ? sections.length - 1 :
+      Math.max(0, sections.findLastIndex(section => section.getBoundingClientRect().top <= 132));
+    const button = nav.children[index];
+    if (button === active) return;
+    active?.removeAttribute("aria-current");
+    button.setAttribute("aria-current", "location");
+    active = button;
+  }
+  window.addEventListener("scroll", updateLocation, { passive: true, signal });
+  window.addEventListener("resize", updateLocation, { signal });
+  requestAnimationFrame(() => { if (!signal.aborted) updateLocation(); });
+  return nav;
+}
+
 export async function renderSettings({ appEl, signal }) {
   const { policy } = await apiFetch("/admin/api/policy", { signal });
   if (signal.aborted) return;
@@ -110,10 +145,10 @@ export async function renderSettings({ appEl, signal }) {
     showAlertBox(alertBox, "alert-error", "当前账号为普通监考员，仅可查看比赛策略，修改策略与规则需要管理员权限。");
   }
   const badge = createElement("span", { class: "badge badge-info", text: `当前规则版本 v${policy.rulesVersion || 1}` });
-  const form = createElement("form", { class: "card" }, [
-    alertBox,
-    ...buildSettingsFormSections(policy, badge),
-    createElement("div", { style: "margin-top:18px;" }, createElement("button", { type: "submit", class: "btn", text: "保存考试策略" })),
+  const sections = buildSettingsFormSections(policy, badge);
+  const form = createElement("form", { class: "policy-form" }, [
+    alertBox, ...sections,
+    createElement("div", { class: "policy-save" }, createElement("button", { type: "submit", class: "btn", text: "保存考试策略" })),
   ]);
   const { write, syncControls } = createAdminActions(form, signal);
   syncControls();
@@ -129,7 +164,7 @@ export async function renderSettings({ appEl, signal }) {
     });
   });
   appEl.append(
-    pageHeader("CTF 比赛监考策略配置", "调整后实时下发至所有在线监考客户端 · 客户端校验和与数据清理请前往「清理与校验」"),
-    form
+    pageHeader("比赛策略", "保存后，在线客户端将在下一次心跳时更新策略。"),
+    createElement("div", { class: "policy-layout" }, [policyNavigation(sections, signal), form])
   );
 }

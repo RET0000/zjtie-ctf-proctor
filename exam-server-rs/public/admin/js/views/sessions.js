@@ -37,6 +37,8 @@ function renderOverviewStats(statsWrap, sessions) {
     const meter = createElement("span", { class: "stat-meter", "aria-hidden": "true" });
     meter.style.setProperty("--share", (100 * ratio) + "%");
     cards[i].append(icon(name, 21), meter);
+    cards[i].title = ["在线会话", "去重账号", "有预警的会话", "通过校验的会话"][i]
+      + "占全部会话的 " + Math.round(100 * ratio) + "%";
   });
   statsWrap.replaceChildren(...cards);
 }
@@ -76,7 +78,7 @@ function buildSessionsHeader(liveSyncPill, accessHint, toggleAutoBtn, onRefreshN
   }, [icon("refresh"), "立即刷新"]);
   return createElement("div", { class: "page-header sessions-header" }, [
     createElement("div", { class: "section-actions" }, [
-      createElement("h1", { class: "page-title", text: "监考会话" }), liveSyncPill,
+      createElement("h1", { class: "page-title", text: "监考总览" }), liveSyncPill,
     ]),
     createElement("div", { class: "section-actions" }, [accessHint, toggleAutoBtn, refresh]),
   ]);
@@ -106,7 +108,7 @@ function buildSessionsToolbar(state, redraw) {
   const searchInput = createElement("input", {
     type: "search",
     class: "search-input",
-    placeholder: "搜索账号、IP 或会话 ID",
+    placeholder: "搜索账号、IP、ID",
     "aria-label": "搜索账号、IP、会话 ID、校验和或监考员",
     value: state.searchQuery,
   });
@@ -126,6 +128,7 @@ function buildSessionsToolbar(state, redraw) {
     filterBar.firstElementChild.click();
     searchInput.focus();
   };
+  for (const button of filterBar.children) button.setAttribute("aria-label", button.textContent);
   const toolbarEl = createElement("div", { class: "card toolbar-card" }, [
     filterBar,
     createElement("div", { class: "toolbar-right" }, [
@@ -133,7 +136,19 @@ function buildSessionsToolbar(state, redraw) {
       buildViewModeToggle(state, onRender),
     ]),
   ]);
-  return { toolbarEl, searchInput };
+  // Keep button nodes and keyboard focus across server pushes.
+  function updateCounts(sessions) {
+    const proctorId = getCurrentProctor()?.id;
+    filters.forEach(({ matches, label }, index) => {
+      const button = filterBar.children[index];
+      const count = sessions.reduce((n, s) => n + Number(matches(s, proctorId)), 0);
+      if (button.dataset.count === String(count)) return;
+      button.dataset.count = count;
+      button.title = label + " · " + count + " 个会话";
+      button.setAttribute("aria-description", count + " 个会话");
+    });
+  }
+  return { toolbarEl, searchInput, updateCounts };
 }
 
 function loadAccessHintMeta(accessHint, signal) {
@@ -270,6 +285,7 @@ async function fetchAndRenderSessionsList(state, els, redrawSessions) {
     state.index = indexSessions(data.sessions);
     state.lastSync = Date.now();
     renderOverviewStats(els.statsWrap, data.sessions);
+    els.updateCounts(data.sessions);
     redrawSessions();
     updateLiveSyncBadgeEl(els.liveSyncPill, els.liveSyncText, state.autoRefresh, state.streamState, state.lastSync);
   } catch (err) {
@@ -341,7 +357,8 @@ export async function renderSessions(ctx) {
   const redrawSessions = () => list.render(state.index.select(state, getCurrentProctor()?.id), state);
   const toggleAutoBtn = buildAutoRefreshButton(state, liveSyncPill, liveSyncText, loadSessions);
   state.pager = createPager(state, redrawSessions);
-  const { toolbarEl, searchInput } = buildSessionsToolbar(state, redrawSessions);
+  const { toolbarEl, searchInput, updateCounts } = buildSessionsToolbar(state, redrawSessions);
+  els.updateCounts = updateCounts;
   updateLiveSyncBadgeEl(liveSyncPill, liveSyncText, state.autoRefresh, state.streamState);
   renderOverviewAlertsCard(els.alertsCard, globalSync.alerts, new Set());
   ctx.appEl.append(buildSessionsHeader(liveSyncPill, els.accessHint, toggleAutoBtn, reloadAll), els.statsWrap, els.alertsCard, toolbarEl, els.error, state.pager.el, els.content);

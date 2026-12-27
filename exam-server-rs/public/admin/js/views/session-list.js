@@ -18,14 +18,14 @@ function buildSessionMetricChips(session) {
   const aiCount = Number(session.aiCount || 0);
   const stealthCount = Number(session.stealthCount || 0);
   const chips = [
-    createElement("span", { class: `metric-chip${aiCount > 0 ? " danger" : ""}`, text: `AI ${aiCount}` }),
-    createElement("span", { class: `metric-chip${stealthCount > 0 ? " danger" : ""}`, text: `隐身 ${stealthCount}` }),
+    aiCount > 0 && createElement("span", { class: "metric-chip danger", text: `AI ${aiCount}` }),
+    stealthCount > 0 && createElement("span", { class: "metric-chip danger", text: `隐身 ${stealthCount}` }),
     renderChecksumBadge(session.checksumStatus),
   ];
   if (Number(session.switchCount || 0) > 0) {
     chips.push(createElement("span", { class: "metric-chip", text: `切屏 ${session.switchCount}` }));
   }
-  return chips;
+  return chips.filter(Boolean);
 }
 
 function openOverviewShotsLightbox(sessions, targetSessionId) {
@@ -91,6 +91,11 @@ function createControls(record, actions, table) {
   const warn = action("警告", "btn-warn-outline", actions.onWarn);
   warn.prepend(icon("alert", 14));
   const remove = action("删除", "btn-danger-outline session-card-delete", actions.onDelete);
+  if (!table) {
+    remove.setAttribute("aria-label", "删除");
+    remove.title = "删除会话";
+    remove.replaceChildren(icon("trash", 15));
+  }
   const enter = createElement("a", {
     href: `#/session/${encodeURIComponent(record.session.id)}`,
     class: table ? "btn btn-secondary btn-sm" : "btn btn-sm session-card-enter",
@@ -133,13 +138,14 @@ function createRecord(session, actions, table) {
     username = createElement("a", {
       class: "session-card-user session-card-user-link", href: `#/session/${encodeURIComponent(session.id)}`,
     });
-    preview.el.append(createElement("span", { class: "session-card-overlay-top" }, [status, alertBadge]));
+    const identity = createElement("div", { class: "session-card-head" }, [username, status]);
+    const metadata = createElement("div", { class: "session-meta" }, [ip, time]);
+    preview.el.append(createElement("span", { class: "session-card-overlay-top" }, alertBadge));
     record.el = createElement("article", { class: "session-card" }, [
-      preview.el,
+      identity, preview.el,
       createElement("div", { class: "session-card-body" }, [
-        createElement("div", { class: "session-card-head" }, [username, ip]),
-        collab, metrics,
-        createElement("div", { class: "session-card-risks" }, [risks, time]), controls.el,
+        metadata, collab,
+        createElement("div", { class: "session-card-risks" }, [metrics, risks]), controls.el,
       ]),
     ]);
   }
@@ -169,7 +175,7 @@ function createRecord(session, actions, table) {
     record.key = key;
     record.el.classList.toggle(table ? "row-ai" : "card-alert", countSessionAlerts(s) > 0);
     status.replaceChildren(renderStatusBadge(s.status));
-    ip.textContent = s.clientIp || "-";
+    ip.textContent = ip.title = s.clientIp || "-";
     const badges = [renderAssignedBadge(s.assignedProctor, currentId), renderWatcherBadges(s.watchers)].filter(Boolean);
     if (table && !s.assignedProctor?.id) badges.unshift(createElement("span", { class: "muted", text: "未认领" }));
     collab.replaceChildren(...badges);

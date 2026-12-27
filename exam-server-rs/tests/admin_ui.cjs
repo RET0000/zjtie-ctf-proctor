@@ -197,6 +197,11 @@ async function run(browser) {
     await login();
     await snapshot("phone", 390);
     await snapshot("overview");
+    assert.equal(await page.locator(".filter-pills .filter-pill").first().getAttribute("data-count"), "55");
+    await snapshot("tablet", 890);
+    await snapshot("small", 320);
+    assert.ok(await page.locator(".filter-pills").first().evaluate(el => el.scrollWidth <= el.clientWidth));
+    await snapshot("desktop", 1440);
     assert.equal(await page.locator(".session-card").count(), 24);
     assert.equal(requests.alerts, 1);
     assert.equal(requests.sessions, 1);
@@ -252,7 +257,11 @@ async function run(browser) {
     await button("已结束").click();
     await page.locator(".session-card-enter").first().click();
     await wait(".candidate-switcher");
+    await snapshot("detail-wide", 1440);
     await snapshot("detail", 375);
+    const switchButtons = await page.locator(".candidate-switcher button").evaluateAll(nodes =>
+      nodes.map(node => node.getBoundingClientRect().top));
+    assert.equal(switchButtons[0], switchButtons[1]);
     assert.equal(await page.locator(".event-item").count(), 100);
     assert.equal(await page.locator(".shot-card").count(), 48);
     await page.locator(".shot-card img").first().click();
@@ -291,7 +300,14 @@ async function run(browser) {
     await snapshot("proctors", 360);
     await page.click("#nav-settings");
     await wait(".settings-section");
+    await snapshot("settings-wide", 1440);
     await snapshot("settings", 375);
+    assert.ok(await page.evaluate(() => {
+      const toast = document.querySelector(".toast-item");
+      return !toast || toast.getBoundingClientRect().bottom <= document.querySelector(".policy-save button").getBoundingClientRect().top;
+    }));
+    await page.locator(".policy-nav button").last().click();
+    assert.equal(await page.evaluate(() => document.activeElement.closest(".settings-section")?.id), "policy-section-4");
     await page.click("#nav-maintenance");
     await wait(".cleanup-box");
     await snapshot("maintenance", 375);
